@@ -1,6 +1,7 @@
 # qwengine_model: config, safetensors weight loader, per-sequence state, workspace,
 # forward composition, CUDA step graphs, and ModelRuntime.
 set(QWENGINE_MODEL_SOURCES
+  batched_runner.cpp
   config.cpp
   dflash_weights.cpp
   expert_offload.cu

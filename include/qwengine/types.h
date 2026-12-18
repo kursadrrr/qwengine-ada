@@ -222,6 +222,8 @@ struct EngineOptions {
     int device                         = 0;
     std::uint32_t max_context          = 131072;
     std::uint32_t max_pending_requests = 8;
+    // Maximum concurrent sequences in single-weight batched decode (1 = default B=1 path, 2..8 = Blackwell continuous batching, MTP off).
+    std::int32_t max_batch             = 1;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;
     KvCacheStorage kv_cache            = KvCacheStorage::K8V8;

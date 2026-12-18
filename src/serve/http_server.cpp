@@ -48,7 +48,7 @@ bool parse_bounded_int32(const RequestJson& value, std::int64_t min_inclusive,
 HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger)
     : options_(std::move(options)), logger_(std::move(logger)) {
     // One active request plus the FIFO; one extra worker answers health/models while busy.
-    const std::size_t queued_requests = 1U + options_.engine.max_pending_requests;
+    const std::size_t queued_requests = std::size_t(std::max<std::int32_t>(1, options_.engine.max_batch)) + options_.engine.max_pending_requests;
     const std::size_t worker_count    = queued_requests + 1;
     server_.new_task_queue            = [queued_requests, worker_count] {
         return new httplib::ThreadPool(worker_count, worker_count, queued_requests);
@@ -198,7 +198,8 @@ void HttpServer::register_routes() {
                 {"moe_topk", eng.moe_routing.effective_base_k()},
                 {"max_pending_requests", eng.max_pending_requests},
                 {"pending_timeout_ms", eng.pending_timeout_ms},
-                {"max_concurrent_slots", 1},
+                {"max_concurrent_slots", eng.max_batch},
+                {"max_batch", eng.max_batch},
                 {"overlay_path", overlay_path},
                 {"overlay_sha256", overlay_sha256},
             }

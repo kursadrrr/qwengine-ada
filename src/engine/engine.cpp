@@ -13,6 +13,7 @@
 #include "core/model_dims.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
+#include "model/batched_runner.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 #include "model/step_kernels.h"
@@ -242,6 +243,7 @@ public:
 
 private:
     void run(std::promise<void>* ready);
+    void run_batched_loop();
     void start_runtime();
     void process(RequestState& request);
     void publish_stats();
@@ -263,6 +265,7 @@ private:
     // Engine-thread state.
     std::unique_ptr<model::ModelRuntime> rt_;
     std::unique_ptr<model::StepRunner> runner_;
+    std::unique_ptr<model::BatchedRunner> batched_runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
     std::unique_ptr<engine::SessionStore> sessions_;
     std::unique_ptr<engine::NamedSnapshotStore> named_snapshots_;
@@ -371,8 +374,13 @@ void Engine::Impl::start_runtime() {
     const bool dflash = !dflash_dir.empty() &&
                         (options.speculative.backend == SpeculativeBackend::Auto ||
                          options.speculative.backend == SpeculativeBackend::DFlash);
-    const bool mtp = !dflash && (options.speculative.backend == SpeculativeBackend::Auto ||
-                                 options.speculative.backend == SpeculativeBackend::Mtp);
+    const bool batched_mode = options.max_batch > 1;
+    if (batched_mode) {
+        options.speculative.backend = SpeculativeBackend::None;
+    }
+    const bool mtp = !batched_mode && !dflash &&
+                     (options.speculative.backend == SpeculativeBackend::Auto ||
+                      options.speculative.backend == SpeculativeBackend::Mtp);
     model::RuntimeOptions ro;
     ro.model_dir             = options.model_dir;
     ro.overlay_path          = options.overlay_path;
@@ -411,7 +419,12 @@ void Engine::Impl::start_runtime() {
     options.moe_routing = rt_->moe_routing();
     runner_             = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                               /*logit_diagnostics=*/false, dflash);
-    runner_->warmup_graphs();
+    if (batched_mode) {
+        batched_runner_ = std::make_unique<model::BatchedRunner>(
+            *rt_, options.max_batch, options.use_cuda_graph);
+    } else {
+        runner_->warmup_graphs();
+    }
     const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
                                   : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
@@ -450,7 +463,8 @@ void Engine::Impl::start_runtime() {
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
         rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes() + rt_->expert_cache_vram_bytes();
-    memory.state_bytes          = rt_->state().bytes();
+    memory.state_bytes          = rt_->state().bytes() +
+                                  (batched_runner_ ? batched_runner_->state_pool_bytes() : 0U);
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
     memory.host_embed_bytes     = rt_->weights().host_bytes();
     memory.ple_table_bytes      = rt_->ple_store().table_bytes();
@@ -470,7 +484,9 @@ void Engine::Impl::run(std::promise<void>* ready) {
     }
     ready->set_value();
 
-    for (;;) {
+    if (batched_runner_) {
+        run_batched_loop();
+    } else for (;;) {
         std::shared_ptr<RequestState> request;
         ControlEntry control_entry;
         {
@@ -540,8 +556,420 @@ void Engine::Impl::run(std::promise<void>* ready) {
     }
     abandoned_ctrl.clear();
     named_snapshots_.reset();
+    batched_runner_.reset();
     runner_.reset();
     rt_.reset();
+}
+
+
+void Engine::Impl::run_batched_loop() {
+    const std::int32_t B_max    = batched_runner_->max_batch();
+    const std::int32_t capacity = rt_->options().max_context;
+
+    struct BatchSlot {
+        bool active = false;
+        std::shared_ptr<RequestState> rq;
+        std::optional<text::OutputSession> output_session;
+        GenerationResult result;
+        std::vector<TokenId> generated;
+        Clock::time_point t_begin{};
+        Clock::time_point t_first{};
+        Clock::time_point t_decode{};
+        std::uint32_t effective   = 0;
+        FinishReason limit_reason = FinishReason::OutputLimit;
+        std::int32_t pos          = 0;
+        std::int32_t next_token   = 0;
+        std::int32_t prev1        = dims::kEosToken;
+        std::int32_t prev2        = dims::kEosToken;
+        text::OutputDecision decision;
+        bool skip_anchor_on_control = false;
+
+        void reset_slot() {
+            active = false;
+            rq.reset();
+            output_session.reset();
+            result = GenerationResult{};
+            generated.clear();
+            effective = 0;
+            pos = next_token = 0;
+            prev1 = prev2 = dims::kEosToken;
+            decision = text::OutputDecision{};
+            skip_anchor_on_control = false;
+        }
+    };
+
+    std::vector<BatchSlot> slots(static_cast<std::size_t>(B_max));
+    std::int32_t active_count = 0;
+
+    auto publish_slot = [](BatchSlot& sl, text::PublishedOutput output) {
+        for (OutputDelta& delta : output) {
+            if (delta.text.empty()) continue;
+            (delta.channel == OutputChannel::Reasoning ? sl.result.reasoning : sl.result.content) +=
+                delta.text;
+            if (sl.rq->streaming()) {
+                Event e;
+                e.kind  = Event::Kind::Delta;
+                e.delta = std::move(delta);
+                sl.rq->push(std::move(e));
+            }
+        }
+    };
+
+    auto push_slot_timing = [](BatchSlot& sl) {
+        if (!sl.rq->streaming() || !sl.rq->observation.live_timings) return;
+        Event e;
+        e.kind   = Event::Kind::Timing;
+        e.timing = GenerationTimingObservation{
+            static_cast<std::uint32_t>(sl.generated.size()),
+            ns_between(sl.t_begin, sl.t_first),
+            ns_between(sl.t_first, Clock::now())};
+        sl.rq->push(std::move(e));
+    };
+
+    auto feed_slot = [&](BatchSlot& sl, TokenId tok) {
+        const auto remaining = static_cast<std::uint32_t>(sl.effective - sl.generated.size());
+        text::OutputDecision dec = sl.output_session->preview_model(
+            std::span<const TokenId>(&tok, 1), remaining, sl.limit_reason);
+        publish_slot(sl, sl.output_session->commit_preview());
+        if (dec.accepted_tokens > 0) {
+            sl.generated.push_back(tok);
+        }
+        push_slot_timing(sl);
+        return dec;
+    };
+
+    auto finalize_slot = [&](BatchSlot& sl) {
+        const auto t_end                          = Clock::now();
+        sl.result.timings.decode_seconds          = seconds_between(sl.t_decode, t_end);
+        sl.result.timings.generation_wall_seconds = seconds_between(sl.t_first, t_end);
+        sl.result.generated_token_ids             = std::move(sl.generated);
+        sl.result.finish_reason                   = sl.decision.finish_reason;
+        sl.result.matched_stop_string             = sl.output_session->matched_stop_string();
+        sl.result.tool_calls                      = sl.output_session->take_tool_calls();
+        sl.result.tool_call_parse                 = sl.output_session->tool_call_parse_diagnostics();
+        sl.result.reasoning_tokens                = sl.output_session->reasoning_tokens();
+        sl.result.thinking                        = sl.output_session->thinking_stats();
+        sl.result.timings.total_seconds =
+            sl.rq->preparation.seconds + seconds_between(sl.rq->submitted, t_end);
+        auto req_ptr = sl.rq;
+        auto res     = std::move(sl.result);
+        sl.reset_slot();
+        --active_count;
+        req_ptr->finish(std::move(res));
+    };
+
+    auto apply_control_if_needed = [&](std::int32_t b, BatchSlot& sl) {
+        while (!sl.decision.finished() &&
+               sl.decision.continuation == text::ContinuationAction::ApplyTargetControl) {
+            const auto control_span = sl.output_session->pending_control_tokens();
+            const std::vector<TokenId> control(control_span.begin(), control_span.end());
+            std::vector<TokenId> forced;
+            if (!sl.skip_anchor_on_control) forced.push_back(sl.next_token);
+            sl.skip_anchor_on_control = false;
+            if (control.size() > 1) {
+                forced.insert(forced.end(), control.begin(), control.end() - 1);
+            }
+            for (const TokenId ftok : forced) {
+                if (sl.pos + 1 > capacity) break;
+                batched_runner_->advance_slot_forced({b, ftok, sl.pos, sl.prev1, sl.prev2});
+                sl.prev2 = sl.prev1;
+                sl.prev1 = ftok;
+                sl.pos += 1;
+                ++local_.decode_steps;
+            }
+            const auto remaining = static_cast<std::uint32_t>(sl.effective - sl.generated.size());
+            sl.decision          = sl.output_session->preview_control(control, remaining);
+            publish_slot(sl, sl.output_session->commit_preview());
+            sl.generated.insert(sl.generated.end(), control.begin(), control.end());
+            push_slot_timing(sl);
+            if (!control.empty()) sl.next_token = control.back();
+        }
+    };
+
+    auto needs_solo_fallback = [&](const RequestState& rq) -> bool {
+        if (!rq.prompt.media.empty()) return true;
+        if (rq.options.execution.parent_snapshot.has_value()) return true;
+        if (rq.options.execution.snapshot_tag.has_value()) return true;
+        if (rq.options.execution.fork_from_prefix) return true;
+        if (rq.options.execution.moe_routing.has_value() &&
+            !rt_->moe_routing().equivalent_to(*rq.options.execution.moe_routing)) {
+            return true;
+        }
+        return false;
+    };
+
+    for (;;) {
+        ControlEntry control_entry;
+        std::shared_ptr<RequestState> solo_req;
+        std::vector<std::pair<std::int32_t, std::shared_ptr<RequestState>>> to_admit;
+
+        {
+            std::unique_lock lock(mu);
+            if (active_count == 0) {
+                active = false;
+                current.reset();
+                cv.wait(lock, [this] {
+                    return stopping || !control_queue.empty() || !queue.empty();
+                });
+            }
+            if (stopping && active_count == 0) break;
+
+            if (!control_queue.empty()) {
+                if (active_count == 0) {
+                    control_entry = std::move(control_queue.front());
+                    control_queue.pop_front();
+                    active = true;
+                }
+            } else if (!stopping) {
+                for (std::int32_t b = 0; b < B_max && !queue.empty(); ++b) {
+                    if (slots[std::size_t(b)].active) continue;
+                    const auto& front_rq = queue.front();
+                    if (needs_solo_fallback(*front_rq)) {
+                        if (active_count == 0 && to_admit.empty()) {
+                            solo_req = std::move(queue.front());
+                            queue.pop_front();
+                            solo_req->dequeued.store(true, std::memory_order_release);
+                            active  = true;
+                            current = solo_req;
+                        }
+                        break;
+                    }
+                    auto rq = std::move(queue.front());
+                    queue.pop_front();
+                    rq->dequeued.store(true, std::memory_order_release);
+                    active = true;
+                    to_admit.emplace_back(b, std::move(rq));
+                }
+            }
+        }
+
+        if (control_entry.done) {
+            std::exception_ptr err;
+            try {
+                if (control_entry.fn) control_entry.fn();
+            } catch (...) {
+                err = std::current_exception();
+            }
+            control_entry.fn = nullptr;
+            publish_stats();
+            {
+                std::lock_guard lock(mu);
+                active = false;
+            }
+            if (err) {
+                control_entry.done->set_exception(std::move(err));
+            } else {
+                control_entry.done->set_value();
+            }
+            continue;
+        }
+
+        if (solo_req) {
+            try {
+                process(*solo_req);
+            } catch (...) {
+                solo_req->fail(std::current_exception());
+            }
+            batched_runner_->reset_graphs_and_cache();
+            publish_stats();
+            std::lock_guard lock(mu);
+            active = false;
+            current.reset();
+            continue;
+        }
+
+        // Admit new requests into free batch slots (prefill or ~0.4 ms D2D fork!)
+        for (auto& [b, rq] : to_admit) {
+            BatchSlot& sl = slots[std::size_t(b)];
+            sl.reset_slot();
+            sl.rq                       = rq;
+            sl.t_begin                  = Clock::now();
+            sl.result.prompt            = rq->summary;
+            sl.result.thinking.configured_budget =
+                rq->options.execution.thinking.disable_thinking_control
+                    ? std::nullopt
+                    : rq->options.execution.thinking.budget;
+            sl.result.speculative.backend     = SpeculativeBackend::None;
+            sl.result.timings.prepare_seconds = rq->preparation.seconds;
+            try {
+                if (rq->cancelled.load()) {
+                    sl.result.finish_reason = FinishReason::Cancelled;
+                    rq->finish(std::move(sl.result));
+                    sl.reset_slot();
+                    continue;
+                }
+                if (sl.t_begin > rq->deadline) {
+                    throw RequestError(RequestErrorKind::QueueTimeout,
+                                       "inference request expired while waiting in the queue");
+                }
+                const std::vector<std::int32_t>& prompt = rq->prompt.token_ids;
+                const auto n                            = static_cast<std::int32_t>(prompt.size());
+                if (n == 0) {
+                    throw RequestError(RequestErrorKind::InvalidRequest, "prompt is empty");
+                }
+                if (n >= capacity) {
+                    throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                                       "prompt of " + std::to_string(n) +
+                                           " tokens leaves no room in context " +
+                                           std::to_string(capacity));
+                }
+                const std::uint32_t requested = rq->options.execution.requested_output_tokens;
+                const auto room               = static_cast<std::uint32_t>(capacity - n);
+                sl.effective                  = std::min(requested, room);
+                sl.limit_reason =
+                    requested <= room ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
+
+                sl.output_session.emplace(frontend.make_output_session(
+                    rq->prompt, rq->options.stop, rq->options.output,
+                    rq->options.execution.thinking));
+                try {
+                    sl.output_session->validate_generation_capacity(sl.effective);
+                } catch (const std::invalid_argument& error) {
+                    throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                                       error.what());
+                }
+
+                kernels::SamplingConfig sampling;
+                sampling.temperature       = rq->sampling.temperature;
+                sampling.top_k             = rq->sampling.top_k;
+                sampling.top_p             = rq->sampling.top_p;
+                sampling.min_p             = rq->sampling.min_p;
+                sampling.presence_penalty  = rq->sampling.presence_penalty;
+                sampling.frequency_penalty = rq->sampling.frequency_penalty;
+                sampling.seed              = rq->sampling.seed;
+
+                const bool allow_reuse =
+                    rq->prompt.allow_prefix_reuse && rq->options.execution.allow_prefix_reuse;
+
+                std::int32_t reused    = 0;
+                std::int32_t first_tok = 0;
+                double prefill_ms      = 0.0;
+                batched_runner_->prefill_into_slot(b, prompt, allow_reuse, sampling, reused,
+                                                   first_tok, prefill_ms);
+
+                sl.result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
+                ++local_.requests;
+                local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
+                local_.computed_prefill_tokens += static_cast<std::uint64_t>(n - reused);
+                local_.prefill_seconds += prefill_ms / 1000.0;
+
+                if (rq->streaming()) {
+                    Event start;
+                    start.kind  = Event::Kind::Start;
+                    start.start = GenerationStart{rq->summary, static_cast<std::uint32_t>(reused)};
+                    rq->push(std::move(start));
+                }
+
+                sl.t_first                         = Clock::now();
+                sl.t_decode                        = sl.t_first;
+                sl.result.timings.prefill_seconds  = prefill_ms / 1000.0;
+                sl.result.timings.prompt_wall_seconds = seconds_between(sl.t_begin, sl.t_first);
+                sl.result.timings.first_token_seconds =
+                    rq->preparation.seconds + seconds_between(rq->submitted, sl.t_first);
+
+                sl.pos        = n;
+                sl.prev1      = prompt[std::size_t(n - 1)];
+                sl.prev2      = n >= 2 ? prompt[std::size_t(n - 2)] : dims::kEosToken;
+                sl.next_token = first_tok;
+                sl.active     = true;
+                ++active_count;
+
+                sl.decision = feed_slot(sl, first_tok);
+                sl.skip_anchor_on_control =
+                    sl.decision.continuation == text::ContinuationAction::ApplyTargetControl &&
+                    sl.decision.accepted_tokens == 0;
+                apply_control_if_needed(b, sl);
+                if (sl.decision.finished()) {
+                    finalize_slot(sl);
+                }
+            } catch (...) {
+                auto err_rq = sl.rq;
+                if (sl.active) --active_count;
+                sl.reset_slot();
+                if (err_rq) err_rq->fail(std::current_exception());
+            }
+        }
+
+        if (active_count <= 0) {
+            publish_stats();
+            continue;
+        }
+
+        // Collect active slots for ONE batched decode step
+        std::vector<model::BatchedSlotInput> step_in;
+        step_in.reserve(std::size_t(active_count));
+        for (std::int32_t b = 0; b < B_max; ++b) {
+            BatchSlot& sl = slots[std::size_t(b)];
+            if (!sl.active) continue;
+            if (sl.rq->cancelled.load()) {
+                sl.decision = sl.output_session->preview_terminal(FinishReason::Cancelled);
+                publish_slot(sl, sl.output_session->commit_preview());
+                finalize_slot(sl);
+                continue;
+            }
+            const auto remaining = static_cast<std::uint32_t>(sl.effective - sl.generated.size());
+            const std::uint32_t model_rem =
+                sl.output_session->model_token_budget_remaining(remaining);
+            if (model_rem == 0 || sl.pos + 1 > capacity) {
+                sl.decision = sl.output_session->preview_terminal(FinishReason::ContextCapacity);
+                publish_slot(sl, sl.output_session->commit_preview());
+                finalize_slot(sl);
+                continue;
+            }
+            step_in.push_back({b, sl.next_token, sl.pos, sl.prev1, sl.prev2});
+        }
+
+        if (step_in.empty()) {
+            publish_stats();
+            continue;
+        }
+
+        const auto t_step0 = Clock::now();
+        std::vector<std::int32_t> sampled_tokens;
+        try {
+            batched_runner_->step_active(step_in, sampled_tokens);
+        } catch (...) {
+            auto ex = std::current_exception();
+            for (const auto& inp : step_in) {
+                BatchSlot& sl = slots[std::size_t(inp.slot)];
+                auto err_rq   = sl.rq;
+                if (sl.active) --active_count;
+                sl.reset_slot();
+                if (err_rq) err_rq->fail(ex);
+            }
+            publish_stats();
+            continue;
+        }
+        const double step_sec = seconds_between(t_step0, Clock::now());
+        ++local_.decode_steps;
+        local_.committed_decode_tokens += static_cast<std::uint64_t>(step_in.size());
+        local_.decode_seconds += step_sec;
+
+        for (std::size_t i = 0; i < step_in.size(); ++i) {
+            const std::int32_t b = step_in[i].slot;
+            BatchSlot& sl        = slots[std::size_t(b)];
+            if (!sl.active) continue;
+            sl.prev2 = sl.prev1;
+            sl.prev1 = sl.next_token;
+            sl.pos += 1;
+            ++sl.result.speculative.rounds;
+            ++sl.result.speculative.plain_steps;
+
+            const TokenId tok = sampled_tokens[i];
+            sl.decision       = feed_slot(sl, tok);
+            sl.skip_anchor_on_control =
+                sl.decision.continuation == text::ContinuationAction::ApplyTargetControl &&
+                sl.decision.accepted_tokens == 0;
+            if (!sl.skip_anchor_on_control) {
+                sl.next_token = tok;
+            }
+            apply_control_if_needed(b, sl);
+            if (sl.decision.finished()) {
+                finalize_slot(sl);
+            }
+        }
+        if (local_.decode_steps % 32 == 0) publish_stats();
+    }
 }
 
 void Engine::Impl::publish_stats() {

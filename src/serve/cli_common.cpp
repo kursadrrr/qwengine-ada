@@ -185,6 +185,10 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.cpu_threads = n;
     } else if (arg == "--read-threads") {
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
+    } else if (arg == "--max-batch") {
+        const int mb = parse_nonnegative_int(value("--max-batch"), "max-batch");
+        if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1,8]");
+        options.max_batch = mb;
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
     } else if (arg == "--device") {
@@ -232,6 +236,9 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.read_threads < 1 || options.read_threads > 64) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
+    if (options.max_batch < 1 || options.max_batch > 8) {
+        throw std::invalid_argument("--max-batch must be in [1,8]");
+    }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
     if (options.moe_routing.top_k != 0 &&
         (options.moe_routing.top_k < 8 || options.moe_routing.top_k > 16)) {
@@ -271,6 +278,7 @@ std::string engine_flags_usage() {
            "  --cpu-threads N           CPU MoE worker threads (0 = auto physical cores)\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
+           "  --max-batch N             concurrent batched decode slots [1..8] (default 1; >1 forces --spec none)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
            "  --device N                CUDA device (default 0)\n"
            "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n";

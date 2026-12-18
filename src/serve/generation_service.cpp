@@ -104,7 +104,8 @@ GenerationService::GenerationService(ServeOptions options) : options_(std::move(
         overlay_sha256_ = compute_overlay_sha256_hex(options_.engine.overlay_path);
     }
     request_capacity_ = std::make_shared<RequestCapacity>(
-        1U + static_cast<std::size_t>(options_.engine.max_pending_requests));
+        static_cast<std::size_t>(std::max<std::int32_t>(1, options_.engine.max_batch)) +
+        static_cast<std::size_t>(options_.engine.max_pending_requests));
 }
 
 std::shared_ptr<RequestLifetime>
