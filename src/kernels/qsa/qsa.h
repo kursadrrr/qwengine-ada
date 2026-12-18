@@ -59,11 +59,16 @@ enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2 };
 
 struct QsaKvCache {
     QsaKvFormat format = QsaKvFormat::K8V4;
-    int32_t capacity_tokens = 0;  // multiple of 64
+    int32_t capacity_tokens = 0;       // total capacity, multiple of 64
+    int32_t vram_capacity_tokens = 0;  // tokens < vram_capacity_tokens live in k/v; >= live in host_k/host_v
     void* k = nullptr;
     void* v = nullptr;
     void* k_scale = nullptr;
     void* v_scale = nullptr;
+    void* host_k = nullptr;
+    void* host_v = nullptr;
+    void* host_k_scale = nullptr;
+    void* host_v_scale = nullptr;
 };
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
@@ -75,6 +80,8 @@ size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);
 // Carves the planes out of one allocation of qsa_kv_layer_bytes(format, capacity) bytes
 // (base 256-byte aligned). capacity_tokens is rounded up to a page multiple.
 QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_tokens);
+QsaKvCache qsa_kv_cache_tiered_view(QsaKvFormat format, void* vram_base, int32_t vram_tokens,
+                                    void* host_base, int32_t total_tokens);
 // Byte extents of those planes in address order: k, k_scale, v, v_scale (BF16: k, v; then two
 // empty planes). Each is position-major: tokens < n use its first pages(n) * 64 * bytes / tokens.
 struct QsaKvPlane {

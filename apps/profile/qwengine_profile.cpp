@@ -194,11 +194,13 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             });
 
             // MoE breakdown
+            const k::MoeRoutingParams moe_routing = fwd.context().moe_routing;
             us["11a_router_gemv_x40"] += timer.measure_us(s, [&] {
                 dense_bf16(ws.mix, L.moe.router, k::linear_store_f32(ws.router));
             });
             us["11b_moe_route_x40"] += timer.measure_us(s, [&] {
-                k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
+                k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx,
+                                    ws.moe_decode.wts, s, moe_routing);
             });
             us["12_moe_shared_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.mix, L.moe.shared_gate_up, k::linear_swiglu(ws.shared_h));
@@ -207,17 +209,19 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             });
             if (L.experts_on_gpu) {
                 us["13_moe_up_gpu"] += timer.measure_us(s, [&] {
-                    k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, L.experts, ws.moe_decode.act, false, s);
+                    k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, L.experts, ws.moe_decode.act,
+                                     false, s, moe_routing);
                 });
                 us["14_moe_down_gpu"] += timer.measure_us(s, [&] {
-                    k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
-                                               L.experts, ws.y_shared, ws.inj, ws.X, false, s);
+                    k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                               ws.moe_decode.wts, L.experts, ws.y_shared, ws.inj,
+                                               ws.X, false, s, moe_routing);
                 });
             } else if (fwd.context().offload) {
                 const auto t_off0 = std::chrono::steady_clock::now();
                 fwd.context().offload->run_decode(l, ws.mix, T, ws.moe_decode.idx, ws.moe_decode.wts,
                                                   ws.moe_decode.act, L.host_experts, ws.y_shared,
-                                                  ws.inj, ws.X, s);
+                                                  ws.inj, ws.X, s, {}, false, moe_routing);
                 CUDA_CHECK(cudaStreamSynchronize(s));
                 us["13b_moe_offload"] +=
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_off0)
@@ -375,6 +379,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
             if (a == "--model-dir" && i + 1 < argc) opt.model_dir = argv[++i];
+            else if (a == "--overlay" && i + 1 < argc) opt.overlay_path = argv[++i];
             else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
             else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
             else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;

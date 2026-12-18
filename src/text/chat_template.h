@@ -14,7 +14,7 @@
 
 namespace qwengine::text {
 
-inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
+inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "</think>";
 
 // Template parameters of the Qwen3.8-Flash-Next chat_template.jinja that the frontend sets.
 // Typed options win; chat_template_kwargs_json may set them too but must not conflict.

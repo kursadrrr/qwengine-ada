@@ -82,8 +82,14 @@ void launch_fp8_ksplit(const Fp8Call& call) {
     static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
-    CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
-                                                    typename Traits::Output, true, Traits::kPair>,
+    constexpr auto kernel = fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
+                                                      typename Traits::Output, true, Traits::kPair>;
+    if constexpr (Schedule::kStages > 1) {
+        static const cudaError_t carveout = cudaFuncSetAttribute(
+            kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        static_cast<void>(carveout);
+    }
+    CUDA_CHECK(pdl_launch(kernel,
                           dim3(kBlocks), dim3(Schedule::kThreads), 0, call.stream, call.x, call.codes,
                           call.scales, output, int(call.tokens)));
 }

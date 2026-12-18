@@ -28,6 +28,10 @@ void launch_a16_tile(const Fp8Call& call) {
     using Geometry = Fp8Geometry<N, 2048>;
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
     if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>(call);
+#if defined(QWENGINE_TARGET_SM_80)
+    if (call.tokens <= 4) return launch_fp8_ksplit<Geometry, kKind, 8, Tile8>(call);
+    if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, Tile8>(call);
+#else
     if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>(call);
     if (call.tokens <= 8) {
         if constexpr (MmaTile8) {
@@ -36,6 +40,7 @@ void launch_a16_tile(const Fp8Call& call) {
             return launch_fp8_simt<Geometry, kKind, 8, C8>(call);
         }
     }
+#endif
     return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
 }
 

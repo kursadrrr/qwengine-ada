@@ -276,7 +276,7 @@ nlohmann::ordered_json special_token_variables(const nlohmann::ordered_json& con
 
 ChatRenderOptions render_options(const PromptOptions& options) {
     return ChatRenderOptions{
-        .add_generation_prompt     = true,
+        .add_generation_prompt     = options.add_generation_prompt,
         .enable_thinking           = options.enable_thinking,
         .reasoning_effort          = options.reasoning_effort,
         .preserve_thinking         = options.preserve_thinking,

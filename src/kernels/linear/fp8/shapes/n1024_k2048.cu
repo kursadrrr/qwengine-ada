@@ -15,12 +15,19 @@ using C8   = Fp8SimtSchedule<2, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacke
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
 using C16  = Fp8SimtSchedule<2, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::TokenTilesContiguous, 2, 1>;
+using Tile8 = Fp8A16KSplitSchedule<8, 8, 2, Fp8A16KSplitCache::Default,
+                                   Fp8A16KSplitCache::Streaming,
+                                   Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 
 Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>;
     if (tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>;
     if (tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>;
+#if defined(QWENGINE_TARGET_SM_80)
+    if (tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, Tile8>;
+#else
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>;
+#endif
     return launch_fp8_simt<Geometry, kKind, 16, C16>;
 }
 } // namespace

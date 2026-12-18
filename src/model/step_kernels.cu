@@ -317,6 +317,15 @@ __global__ void gather_rows_kernel(const uint8_t* src_codes, const __nv_bfloat16
   if (threadIdx.x == 0) dst_scales[row] = src_scales[src];
 }
 
+__global__ void gather_bf16_rows_kernel(const __nv_bfloat16* src, const int32_t* vocab, int32_t k,
+                                        __nv_bfloat16* dst) {
+  const int32_t row = blockIdx.x;
+  const int32_t src_r = vocab[row];
+  const auto* s = reinterpret_cast<const uint4*>(src + std::size_t(src_r) * k);
+  auto* d = reinterpret_cast<uint4*>(dst + std::size_t(row) * k);
+  for (int i = threadIdx.x; i < k / 8; i += blockDim.x) d[i] = s[i];
+}
+
 __global__ void ablate_delta_add_kernel(float* __restrict__ X, const float* __restrict__ delta,
                                         const float* __restrict__ dir1,
                                         const float* __restrict__ weight1_ptr,
@@ -563,6 +572,13 @@ void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, 
                      cudaStream_t s) {
   if (k % 16 != 0) throw std::invalid_argument("gather_fp8_rows: k must be a multiple of 16");
   gather_rows_kernel<<<rows, 128, 0, s>>>(src_codes, src_scales, vocab, k, dst_codes, dst_scales);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_bf16_rows(const __nv_bfloat16* src, const int32_t* vocab, int32_t rows, int32_t k,
+                      __nv_bfloat16* dst, cudaStream_t s) {
+  if (k % 8 != 0) throw std::invalid_argument("gather_bf16_rows: k must be a multiple of 8");
+  gather_bf16_rows_kernel<<<rows, 256, 0, s>>>(src, vocab, k, dst);
   CUDA_CHECK(cudaGetLastError());
 }
 

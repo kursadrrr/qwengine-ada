@@ -14,9 +14,11 @@
 namespace qwengine::serve {
 
 std::string make_models_list(const std::string& model_id, std::int64_t created,
-                             std::uint32_t max_model_len);
+                             std::uint32_t max_model_len,
+                             std::uint32_t config_max_position_embeddings = 0);
 std::string make_model_object(const std::string& model_id, std::int64_t created,
-                              std::uint32_t max_model_len);
+                              std::uint32_t max_model_len,
+                              std::uint32_t config_max_position_embeddings = 0);
 std::string make_error_body(const ApiError& error);
 std::int64_t unix_time_now();
 

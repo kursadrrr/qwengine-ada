@@ -28,7 +28,6 @@ using namespace qwengine::kernels;
 constexpr int kH    = dims::kHidden;       // 2048
 constexpr int kI    = dims::kExpertInter;  // 512
 constexpr int kE    = dims::kExperts;      // 256
-constexpr int kTopK = dims::kTopK;         // 8
 constexpr int kRld  = dims::kRouterRows;   // 257
 
 double e2m1_decode(uint8_t nibble) {
@@ -129,12 +128,36 @@ void test_nvfp4_moe_decode_and_prefill() {
     DeviceBuffer d_inj(kMaxT * 4 * sizeof(float));
     DeviceBuffer d_X_dec(kMaxT * 4 * kH * sizeof(float));
     DeviceBuffer d_X_pre(kMaxT * 4 * kH * sizeof(float));
-    DeviceBuffer d_dec_ws(moe_decode_workspace_bytes());
-    DeviceBuffer d_pre_ws(moe_prefill_workspace_bytes(kMaxT));
-    MoeDecodeWorkspace dec_ws  = make_moe_decode_workspace(d_dec_ws.p);
-    MoePrefillWorkspace pre_ws = make_moe_prefill_workspace(d_pre_ws.p, kMaxT);
+    require(moe_decode_workspace_bytes(8) == 66048, "top_k=8 decode workspace must be 66,048 B");
+    require(moe_decode_workspace_bytes(12) == 132096, "top_k=12 decode workspace must be 132,096 B");
+    require(moe_decode_workspace_bytes(16) == 132096, "top_k=16 decode workspace must be 132,096 B");
+    require(moe_decode_workspace_bytes() == 132096, "default decode workspace must be 132,096 B");
 
-    auto run_case = [&](int T, bool check_decode) {
+    DeviceBuffer d_dec_ws8(moe_decode_workspace_bytes(8));
+    MoeDecodeWorkspace dec_ws8 = make_moe_decode_workspace(d_dec_ws8.p, 8);
+    require(dec_ws8.bytes == 66048 && dec_ws8.max_top_k == 8, "dec_ws8 metadata mismatch");
+    require_moe_decode_workspace(dec_ws8, MoeRoutingParams{8, 8, -1.0f});
+    {
+        bool threw = false;
+        try {
+            require_moe_decode_workspace(dec_ws8, MoeRoutingParams{12, 12, -1.0f});
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "require_moe_decode_workspace must reject top_k=12 on 66,048 B ws");
+    }
+
+    DeviceBuffer d_dec_ws(moe_decode_workspace_bytes(dims::kMaxTopK));
+    DeviceBuffer d_pre_ws(moe_prefill_workspace_bytes(kMaxT, dims::kMaxTopK));
+    MoeDecodeWorkspace dec_ws  = make_moe_decode_workspace(d_dec_ws.p, dims::kMaxTopK);
+    require(dec_ws.bytes == 132096 && dec_ws.max_top_k == 16, "dec_ws16 metadata mismatch");
+    require_moe_decode_workspace(dec_ws, MoeRoutingParams{8, 8, -1.0f});
+    require_moe_decode_workspace(dec_ws, MoeRoutingParams{12, 12, -1.0f});
+    require_moe_decode_workspace(dec_ws, MoeRoutingParams{16, 16, -1.0f});
+    MoePrefillWorkspace pre_ws = make_moe_prefill_workspace(d_pre_ws.p, kMaxT, dims::kMaxTopK);
+
+    auto run_case = [&](int T, bool check_decode, MoeRoutingParams routing, bool mixed_entropy,
+                        const char* label) {
         std::vector<__nv_bfloat16> h_x(std::size_t(T) * kH);
         std::vector<float> h_router(std::size_t(T) * kRld, -50.0f);
         std::vector<float> h_yshared(std::size_t(T) * kH);
@@ -143,8 +166,20 @@ void test_nvfp4_moe_decode_and_prefill() {
 
         for (auto& v : h_x) v = __float2bfloat16(fdist(rng) * 0.5f);
         for (int t = 0; t < T; ++t) {
-            for (int e = 0; e < kActiveExperts; ++e) {
-                h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+            if (mixed_entropy && (t % 2 == 0)) {
+                // Sharp low-entropy router logits: H(p) < 0.6 (must use base_k, zero out boost slots).
+                for (int e = 0; e < kActiveExperts; ++e) {
+                    h_router[std::size_t(t) * kRld + e] = (e == (t % 8)) ? 8.0f : (-2.0f + 0.1f * fdist(rng));
+                }
+            } else if (mixed_entropy) {
+                // Flat high-entropy router logits: H(p) ~ log(24) = 3.17 (must boost to boost_k).
+                for (int e = 0; e < kActiveExperts; ++e) {
+                    h_router[std::size_t(t) * kRld + e] = 0.05f * fdist(rng);
+                }
+            } else {
+                for (int e = 0; e < kActiveExperts; ++e) {
+                    h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+                }
             }
             h_router[std::size_t(t) * kRld + kE] = 0.25f;
         }
@@ -160,28 +195,46 @@ void test_nvfp4_moe_decode_and_prefill() {
 
         moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p), static_cast<const float*>(d_router.p),
                     kRld, T, exp, static_cast<const float*>(d_yshared.p),
-                    static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_pre.p), pre_ws, nullptr);
+                    static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_pre.p), pre_ws,
+                    nullptr, routing);
 
         std::vector<float> h_X_pre(h_X0.size());
         CUDA_CHECK(cudaMemcpy(h_X_pre.data(), d_X_pre.p, h_X_pre.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
+        const int max_k = routing.max_k();
+        std::vector<int32_t> h_pre_idx(std::size_t(T) * max_k);
+        std::vector<float> h_pre_wts(std::size_t(T) * max_k);
+        CUDA_CHECK(cudaMemcpy(h_pre_idx.data(), pre_ws.idx, h_pre_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_pre_wts.data(), pre_ws.wts, h_pre_wts.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
         std::vector<float> h_X_dec;
+        std::vector<int32_t> h_dec_idx;
+        std::vector<float> h_dec_wts;
         if (check_decode) {
+            const MoeDecodeWorkspace& active_dec_ws = (routing.max_k() <= 8) ? dec_ws8 : dec_ws;
+            require_moe_decode_workspace(active_dec_ws, routing);
             CUDA_CHECK(cudaMemcpy(d_X_dec.p, h_X0.data(), h_X0.size() * sizeof(float), cudaMemcpyHostToDevice));
-            moe_route_decode(static_cast<const float*>(d_router.p), kRld, T, dec_ws.idx, dec_ws.wts, nullptr);
-            moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), T, dec_ws.idx, exp, dec_ws.act, false, nullptr);
-            moe_down_combine_decode(dec_ws.act, T, dec_ws.idx, dec_ws.wts, exp,
+            moe_route_decode(static_cast<const float*>(d_router.p), kRld, T, active_dec_ws.idx,
+                             active_dec_ws.wts, nullptr, routing);
+            moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), T, active_dec_ws.idx, exp,
+                          active_dec_ws.act, false, nullptr, routing);
+            moe_down_combine_decode(active_dec_ws.act, T, active_dec_ws.idx, active_dec_ws.wts, exp,
                                     static_cast<const float*>(d_yshared.p),
                                     static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_dec.p),
-                                    false, nullptr);
+                                    false, nullptr, routing);
             h_X_dec.resize(h_X0.size());
+            h_dec_idx.resize(std::size_t(T) * max_k);
+            h_dec_wts.resize(std::size_t(T) * max_k);
             CUDA_CHECK(cudaMemcpy(h_X_dec.data(), d_X_dec.p, h_X_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_dec_idx.data(), active_dec_ws.idx, h_dec_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_dec_wts.data(), active_dec_ws.wts, h_dec_wts.size() * sizeof(float), cudaMemcpyDeviceToHost));
         }
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        // CPU FP64 oracle for tokens 0 and T-1 (verifying exact routing + separate gate/up factors + SwiGLU + GR write).
+        // CPU FP64 oracle for tokens 0, 1 (if mixed_entropy), and T-1.
         std::vector<int> check_tokens = {0};
-        if (T > 1) check_tokens.push_back(T - 1);
+        if (mixed_entropy && T > 1) check_tokens.push_back(1);
+        if (T > 2 || (!mixed_entropy && T > 1)) check_tokens.push_back(T - 1);
         double max_rel_pre = 0.0, max_rel_dec = 0.0, max_rel_diff = 0.0;
         for (int t : check_tokens) {
             const float* rrow = h_router.data() + std::size_t(t) * kRld;
@@ -193,20 +246,46 @@ void test_nvfp4_moe_decode_and_prefill() {
                 probs[e] = std::exp(double(rrow[e] - rmax));
                 sum_exp += probs[e];
             }
-            for (int e = 0; e < kE; ++e) probs[e] /= sum_exp;
+            double entropy = 0.0;
+            for (int e = 0; e < kE; ++e) {
+                probs[e] /= sum_exp;
+                entropy -= probs[e] * std::log(probs[e] + 1e-12);
+            }
+            const int active_k =
+                (routing.entropy_enabled() && entropy >= double(routing.entropy_threshold))
+                    ? routing.boost_k
+                    : routing.base_k;
+            // Verify inactive slots carry sentinel idx == -1 and wts == 0.0f.
+            for (int k = 0; k < max_k; ++k) {
+                if (k < active_k) {
+                    require(h_pre_idx[std::size_t(t) * max_k + k] >= 0, "prefill active slot idx < 0");
+                    if (check_decode) {
+                        require(h_dec_idx[std::size_t(t) * max_k + k] >= 0, "decode active slot idx < 0");
+                    }
+                } else {
+                    require(h_pre_idx[std::size_t(t) * max_k + k] == -1 &&
+                                h_pre_wts[std::size_t(t) * max_k + k] == 0.0f,
+                            "prefill inactive entropy slot must be (-1, 0.0)");
+                    if (check_decode) {
+                        require(h_dec_idx[std::size_t(t) * max_k + k] == -1 &&
+                                    h_dec_wts[std::size_t(t) * max_k + k] == 0.0f,
+                                "decode inactive entropy slot must be (-1, 0.0)");
+                    }
+                }
+            }
             std::vector<int> order(kE);
             std::iota(order.begin(), order.end(), 0);
-            std::partial_sort(order.begin(), order.begin() + kTopK, order.end(), [&](int a, int b) {
+            std::partial_sort(order.begin(), order.begin() + active_k, order.end(), [&](int a, int b) {
                 if (rrow[a] != rrow[b]) return rrow[a] > rrow[b];
                 return a < b;
             });
             double wsum = 0.0;
-            for (int k = 0; k < kTopK; ++k) wsum += probs[order[k]];
+            for (int k = 0; k < active_k; ++k) wsum += probs[order[k]];
 
             std::vector<double> y_acc(kH, 0.0);
             for (int h = 0; h < kH; ++h) y_acc[h] = double(h_yshared[std::size_t(t) * kH + h]);
 
-            for (int k = 0; k < kTopK; ++k) {
+            for (int k = 0; k < active_k; ++k) {
                 const int e = order[k];
                 const double wk = probs[e] / wsum;
                 const uint8_t* w13_e = h_w13.data() + std::size_t(e) * (2 * kI) * (kH / 2);
@@ -273,7 +352,7 @@ void test_nvfp4_moe_decode_and_prefill() {
                 max_rel_diff = std::max(max_rel_diff, std::sqrt(diff_sq / ref_sq));
             }
         }
-        std::cout << "  MoE T=" << T << " prefill_rel_rmse=" << max_rel_pre;
+        std::cout << "  MoE [" << label << "] T=" << T << " prefill_rel_rmse=" << max_rel_pre;
         if (check_decode) {
             std::cout << " decode_rel_rmse=" << max_rel_dec << " dec_vs_pre=" << max_rel_diff;
         }
@@ -285,10 +364,34 @@ void test_nvfp4_moe_decode_and_prefill() {
         }
     };
 
-    run_case(1, true);
-    run_case(4, true);
-    run_case(8, true);
-    run_case(35, false);
+    // 1. Default top-8 (bit-exact fast path).
+    const MoeRoutingParams r_top8{8, 8, -1.0f};
+    run_case(1, true, r_top8, false, "top8");
+    run_case(4, true, r_top8, false, "top8");
+    run_case(8, true, r_top8, false, "top8");
+    run_case(35, false, r_top8, false, "top8");
+
+    // 2. Fixed boosted top-12 & top-16.
+    const MoeRoutingParams r_top12{12, 12, -1.0f};
+    run_case(1, true, r_top12, false, "top12");
+    run_case(8, true, r_top12, false, "top12");
+    run_case(35, false, r_top12, false, "top12");
+
+    const MoeRoutingParams r_top16{16, 16, -1.0f};
+    run_case(1, true, r_top16, false, "top16");
+    run_case(4, true, r_top16, false, "top16");
+    run_case(8, true, r_top16, false, "top16");
+    run_case(35, false, r_top16, false, "top16");
+
+    // 3. Entropy-gated adaptive routing (mixed low-entropy + high-entropy tokens).
+    const MoeRoutingParams r_ent12{8, 12, 1.6f};
+    run_case(4, true, r_ent12, true, "ent8->12@1.6");
+    run_case(8, true, r_ent12, true, "ent8->12@1.6");
+    run_case(35, false, r_ent12, true, "ent8->12@1.6");
+
+    const MoeRoutingParams r_ent16{8, 16, 2.0f};
+    run_case(8, true, r_ent16, true, "ent8->16@2.0");
+    run_case(35, false, r_ent16, true, "ent8->16@2.0");
 }
 
 void test_quantizers() {
@@ -441,9 +544,120 @@ void test_quantizers() {
     require(fp8_fp4_rel < 0.16, "FP8->NVFP4 expert quantization error too large");
 }
 
+void bench_moe_prefill() {
+    std::cout << "[bench_moe_prefill] E=" << kE << " H=" << kH << " I=" << kI << "\n";
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> sc_dist(16, 80);
+
+    const std::size_t w13_bytes  = std::size_t(kE) * (2 * kI) * (kH / 2);
+    const std::size_t w13s_bytes = std::size_t(kE) * (2 * kI) * (kH / 16);
+    const std::size_t w2_bytes   = std::size_t(kE) * kH * (kI / 2);
+    const std::size_t w2s_bytes  = std::size_t(kE) * kH * (kI / 16);
+
+    std::vector<uint8_t> h_w13(w13_bytes), h_w13s(w13s_bytes), h_w2(w2_bytes), h_w2s(w2s_bytes);
+    for (auto& b : h_w13) b = uint8_t(byte_dist(rng));
+    for (auto& b : h_w13s) b = uint8_t(sc_dist(rng));
+    for (auto& b : h_w2) b = uint8_t(byte_dist(rng));
+    for (auto& b : h_w2s) b = uint8_t(sc_dist(rng));
+    std::vector<float> h_fac(kE, 0.05f);
+
+    DeviceBuffer d_w13(w13_bytes), d_w13s(w13s_bytes), d_w2(w2_bytes), d_w2s(w2s_bytes);
+    DeviceBuffer d_gfac(kE * sizeof(float)), d_ufac(kE * sizeof(float)), d_dfac(kE * sizeof(float));
+    CUDA_CHECK(cudaMemcpy(d_w13.p, h_w13.data(), w13_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w13s.p, h_w13s.data(), w13s_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2.p, h_w2.data(), w2_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2s.p, h_w2s.data(), w2s_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gfac.p, h_fac.data(), d_gfac.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ufac.p, h_fac.data(), d_ufac.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dfac.p, h_fac.data(), d_dfac.bytes, cudaMemcpyHostToDevice));
+
+    Nvfp4Experts exp{};
+    exp.w13             = static_cast<const uint8_t*>(d_w13.p);
+    exp.w13_scale       = static_cast<const uint8_t*>(d_w13s.p);
+    exp.w13_gate_factor = static_cast<const float*>(d_gfac.p);
+    exp.w13_up_factor   = static_cast<const float*>(d_ufac.p);
+    exp.w2              = static_cast<const uint8_t*>(d_w2.p);
+    exp.w2_scale        = static_cast<const uint8_t*>(d_w2s.p);
+    exp.w2_factor       = static_cast<const float*>(d_dfac.p);
+
+    const std::size_t ws_k8  = moe_prefill_workspace_bytes(4096, 8);
+    const std::size_t ws_k16 = moe_prefill_workspace_bytes(4096, 16);
+    std::cout << "  workspace(T=4096, K=8)=" << (double(ws_k8) / (1024.0 * 1024.0))
+              << " MiB, workspace(T=4096, K=16)=" << (double(ws_k16) / (1024.0 * 1024.0)) << " MiB\n";
+
+    DeviceBuffer d_ws(ws_k16);
+    MoePrefillWorkspace ws = make_moe_prefill_workspace(d_ws.p, 4096, 16);
+
+    constexpr int kMaxT = 4096;
+    DeviceBuffer d_x(std::size_t(kMaxT) * kH * sizeof(__nv_bfloat16));
+    DeviceBuffer d_yshared(std::size_t(kMaxT) * kH * sizeof(float));
+    DeviceBuffer d_X(std::size_t(kMaxT) * 4 * kH * sizeof(float));
+    DeviceBuffer d_inj(std::size_t(kMaxT) * 4 * sizeof(float));
+    DeviceBuffer d_logits(std::size_t(kMaxT) * kRld * sizeof(float));
+    CUDA_CHECK(cudaMemset(d_x.p, 0, d_x.bytes));
+    CUDA_CHECK(cudaMemset(d_yshared.p, 0, d_yshared.bytes));
+    CUDA_CHECK(cudaMemset(d_X.p, 0, d_X.bytes));
+    CUDA_CHECK(cudaMemset(d_inj.p, 0, d_inj.bytes));
+
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> h_logits_std(std::size_t(kMaxT) * kRld, 0.0f);
+    std::vector<float> h_logits_mix(std::size_t(kMaxT) * kRld, 0.0f);
+    for (int t = 0; t < kMaxT; ++t) {
+        for (int e = 0; e < kE; ++e) {
+            float v = nd(rng) + (e < 16 ? 0.5f : 0.0f);
+            h_logits_std[std::size_t(t) * kRld + e] = v;
+            // 80% sharp low-entropy (H < 1.6), 20% flat high-entropy (H > 2.5)
+            h_logits_mix[std::size_t(t) * kRld + e] = (t % 5 == 0) ? (v * 0.2f) : (e == (t % kE) ? 10.0f : v * 0.1f);
+        }
+    }
+
+    auto run_bench = [&](int T, MoeRoutingParams r, bool use_mix, const char* label) {
+        CUDA_CHECK(cudaMemcpy(d_logits.p, use_mix ? h_logits_mix.data() : h_logits_std.data(),
+                              std::size_t(T) * kRld * sizeof(float), cudaMemcpyHostToDevice));
+        auto call = [&]() {
+            moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p),
+                        static_cast<const float*>(d_logits.p), kRld, T, exp,
+                        static_cast<const float*>(d_yshared.p),
+                        static_cast<const float*>(d_inj.p), static_cast<float*>(d_X.p), ws,
+                        nullptr, r);
+        };
+        for (int i = 0; i < 15; ++i) call();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        constexpr int kIters = 25;
+        CUDA_CHECK(cudaEventRecord(e0));
+        for (int i = 0; i < kIters; ++i) call();
+        CUDA_CHECK(cudaEventRecord(e1));
+        CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        ms /= kIters;
+        CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaEventDestroy(e1));
+        std::cout << "  [" << label << "] T=" << T << " -> 1L=" << ms << " ms | 40L=" << (ms * 40.0f)
+                  << " ms\n";
+    };
+
+    // Warm up GPU boost clocks before measuring
+    run_bench(4096, MoeRoutingParams{8, 8, -1.0f}, false, "warmup");
+    run_bench(1024, MoeRoutingParams{8, 8, -1.0f}, false, "top8");
+    run_bench(2048, MoeRoutingParams{8, 8, -1.0f}, false, "top8");
+    run_bench(4096, MoeRoutingParams{8, 8, -1.0f}, false, "top8 (1x4096 slice)");
+    run_bench(4096, MoeRoutingParams{12, 12, -1.0f}, false, "top12");
+    run_bench(4096, MoeRoutingParams{16, 16, -1.0f}, false, "top16");
+    run_bench(4096, MoeRoutingParams{8, 12, 1.6f}, true, "ent8->12@1.6(20%hard)");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+        bench_moe_prefill();
+        return 0;
+    }
     std::cout << "[test_nvfp4_moe]\n";
     test_nvfp4_moe_decode_and_prefill();
     test_quantizers();

@@ -14,6 +14,7 @@ struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<qwengine::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    bool disable_thinking_control = false;
     std::string chat_template_kwargs_json;
 };
 

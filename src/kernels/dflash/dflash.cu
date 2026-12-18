@@ -1,7 +1,7 @@
 #include "kernels/dflash/dflash.h"
 
 #include "core/device.h"
-#include "kernels/common/math.h"
+#include "kernels/common/math.cuh"
 #include "kernels/common/score_id_order.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/head/sampling_device.cuh"
@@ -800,11 +800,16 @@ __launch_bounds__(128) __global__
         float wf[16];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
             __nv_fp8x2_e4m3 lo, hi;
             lo.__x        = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
             hi.__x        = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
             const float2 a = static_cast<float2>(lo);
             const float2 b = static_cast<float2>(hi);
+#else
+            const float2 a = e4m3x2_to_float2_alu(static_cast<std::uint16_t>(words[i] & 0xffffu));
+            const float2 b = e4m3x2_to_float2_alu(static_cast<std::uint16_t>(words[i] >> 16));
+#endif
             wf[4 * i + 0] = a.x;
             wf[4 * i + 1] = a.y;
             wf[4 * i + 2] = b.x;

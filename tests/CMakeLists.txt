@@ -24,7 +24,8 @@ qwengine_internal_includes(test_text_and_spec)
 target_link_libraries(test_text_and_spec PRIVATE
   qwengine_text
   qwengine_speculation
-  qwengine_serve_protocol)
+  qwengine_serve_protocol
+  qwengine_core)
 add_test(NAME text_and_spec COMMAND test_text_and_spec)
 
 add_executable(test_dflash2 test_dflash2.cu)

@@ -12,23 +12,23 @@
 namespace qwengine::model {
 namespace {
 
-constexpr int kH    = dims::kHidden;
-constexpr int kTopK = dims::kTopK;
-constexpr int kMaxM = dims::kMaxStepTokens;
+constexpr int kH       = dims::kHidden;
+constexpr int kTopK    = dims::kTopK;
+constexpr int kMaxTopK = dims::kMaxTopK;
+constexpr int kMaxM    = dims::kMaxStepTokens;
 
-// Fused GPU->host zero-copy packer: writes idx[M*8], wts[M*8], and x_bf16[M*2048] directly into
-// the CUDA-mapped pinned ExchangeBuf in a single kernel launch (replaces 3 separate D2H DMAs and
-// can be captured directly inside per-layer offload CUDA graphs).
+// Fused GPU->host zero-copy packer: writes idx[M*max_k], wts[M*max_k], and x_bf16[M*2048] directly
+// into the CUDA-mapped pinned ExchangeBuf in a single kernel launch.
 __global__ void pack_offload_xchg_kernel(const std::int32_t* __restrict__ idx_dev,
                                          const float* __restrict__ wts_dev,
                                          const __nv_bfloat16* __restrict__ x_dev,
                                          std::int32_t* __restrict__ idx_out,
                                          float* __restrict__ wts_out,
-                                         std::uint16_t* __restrict__ x_out, int M) {
+                                         std::uint16_t* __restrict__ x_out, int M, int max_k) {
     const int tid    = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                        static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
-    const int nslots = M * kTopK;
+    const int nslots = M * max_k;
     if (tid < nslots) {
         idx_out[tid] = idx_dev[tid];
         wts_out[tid] = wts_dev[tid];
@@ -64,14 +64,6 @@ __global__ void moe_combine_cpu_gr_kernel(const float* __restrict__ y_cpu,
     xbase[3 * kH]   = fmaf(g.w, acc, xbase[3 * kH]);
 }
 
-std::int32_t max_slots_in_bytes(std::uint64_t bytes) noexcept {
-    constexpr std::uint64_t kSlotBytes = ExpertLayerLayout::kExpertBytes;
-    if (bytes < kSlotBytes + 2048) return 0;
-    // Account for 7 section alignments (<= 7 * 256 = 1792 B).
-    const std::uint64_t usable = bytes - 2048;
-    return static_cast<std::int32_t>(usable / kSlotBytes);
-}
-
 std::uint64_t bytes_for_slots(std::int32_t slots) noexcept {
     const std::uint64_t s = static_cast<std::uint64_t>(std::max(slots, 0));
     std::uint64_t off     = 0;
@@ -85,6 +77,17 @@ std::uint64_t bytes_for_slots(std::int32_t slots) noexcept {
     return off;
 }
 
+std::int32_t max_slots_in_bytes(std::uint64_t bytes) noexcept {
+    constexpr std::uint64_t kSlotBytes = ExpertLayerLayout::kExpertBytes;
+    const std::uint64_t upper          = bytes / kSlotBytes;
+    std::int32_t s = static_cast<std::int32_t>(std::min<std::uint64_t>(
+        upper, static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())));
+    while (s > 0 && bytes_for_slots(s) > bytes) {
+        --s;
+    }
+    return s;
+}
+
 }  // namespace
 
 MoeOffloadMode ExpertOffloadManager::resolve_mode(MoeOffloadMode mode) noexcept {
@@ -95,8 +98,9 @@ MoeOffloadMode ExpertOffloadManager::resolve_mode(MoeOffloadMode mode) noexcept 
 ExpertOffloadManager::ExpertOffloadManager(const ExpertOffloadOptions& options)
     : mode_(resolve_mode(options.mode)), promote_hits_(std::max(1, options.promote_hits)) {
     std::uint64_t pool_bytes = options.pool_bytes;
-    // Cache mode needs at least 64 slots (~109 MiB) so a full M=8 verify batch never self-evicts.
-    const std::uint64_t kMinCacheBytes = bytes_for_slots(kMaxM * kTopK);
+    // Cache mode needs at least kMaxM * kMaxTopK (128) slots (~216 MiB) so a full M=8 verify batch
+    // with up to top-16 routing never self-evicts.
+    const std::uint64_t kMinCacheBytes = bytes_for_slots(kMaxM * kMaxTopK);
     if (mode_ == MoeOffloadMode::Cache && pool_bytes < kMinCacheBytes) {
         pool_bytes = kMinCacheBytes;
     }
@@ -206,6 +210,7 @@ void ExpertOffloadManager::wait_pending_promotion() {
             CacheSlotMeta& meta = slots_[std::size_t(pr.slot)];
             meta.layer          = static_cast<std::int16_t>(pr.layer);
             meta.expert         = static_cast<std::int16_t>(pr.expert);
+            meta.hits           = 2;
             meta.lru            = ++tick_;
         }
         pr.pending = false;
@@ -225,6 +230,7 @@ void ExpertOffloadManager::poll_pending_promotion() {
                 CacheSlotMeta& meta = slots_[std::size_t(pr.slot)];
                 meta.layer          = static_cast<std::int16_t>(pr.layer);
                 meta.expert         = static_cast<std::int16_t>(pr.expert);
+                meta.hits           = 2;
                 meta.lru            = ++tick_;
             }
             pr.pending = false;
@@ -243,6 +249,7 @@ void ExpertOffloadManager::invalidate_cache() {
     for (auto& s : slots_) {
         s.layer  = -1;
         s.expert = -1;
+        s.hits   = 0;
         s.lru    = 0;
         s.pin    = 0;
     }
@@ -254,8 +261,11 @@ void ExpertOffloadManager::invalidate_cache() {
 }
 
 std::int32_t ExpertOffloadManager::pick_victim_slot(std::uint64_t pin_id) {
-    std::int32_t best_slot = -1;
-    std::uint64_t best_lru = std::numeric_limits<std::uint64_t>::max();
+    // Frequency-aware LFU-LRU eviction: evict slot with highest age/(1+min(hits,32))
+    // so hot recurring MoE experts stay VRAM-resident instead of being thrashed by 1-hit bursts.
+    std::int32_t best_slot      = -1;
+    std::uint64_t best_priority = 0;
+    std::uint64_t best_lru      = std::numeric_limits<std::uint64_t>::max();
     for (std::int32_t s = 0; s < cache_slots_; ++s) {
         bool in_flight = false;
         for (const auto& pr : promo_ring_) {
@@ -268,27 +278,29 @@ std::int32_t ExpertOffloadManager::pick_victim_slot(std::uint64_t pin_id) {
         const CacheSlotMeta& m = slots_[std::size_t(s)];
         if (m.pin == pin_id) continue;
         if (m.layer < 0) return s;  // empty slot
-        if (m.lru < best_lru) {
-            best_lru  = m.lru;
-            best_slot = s;
+        const std::uint64_t age   = (tick_ > m.lru) ? (tick_ - m.lru) : 0;
+        const std::uint64_t boost = static_cast<std::uint64_t>(std::min<std::uint32_t>(m.hits, 32u));
+        const std::uint64_t prio  = (age * 64ull) / (1ull + boost);
+        if (best_slot < 0 || prio > best_priority || (prio == best_priority && m.lru < best_lru)) {
+            best_priority = prio;
+            best_lru      = m.lru;
+            best_slot     = s;
         }
-    }
-    if (best_slot < 0) {
-        throw std::runtime_error("ExpertOffloadManager: no unpinned cache slot available");
     }
     return best_slot;
 }
 
-void ExpertOffloadManager::launch_promotion(std::int32_t layer_slot, std::int32_t expert,
+bool ExpertOffloadManager::launch_promotion(std::int32_t layer_slot, std::int32_t expert,
                                             const kernels::Nvfp4Experts& host_exp,
                                             std::uint64_t pin, cudaStream_t main_stream) {
-    if (cache_slots_ <= 0 || layer_slot < 0 || expert < 0 || !host_exp.w13) return;
-    if (slot_of_[std::size_t(layer_slot)][std::size_t(expert)] >= 0) return;
-    if (is_expert_promoting(layer_slot, expert)) return;
+    if (cache_slots_ <= 0 || layer_slot < 0 || expert < 0 || !host_exp.w13) return false;
+    if (slot_of_[std::size_t(layer_slot)][std::size_t(expert)] >= 0) return false;
+    if (is_expert_promoting(layer_slot, expert)) return false;
     const int ring_idx = find_free_promo_ring();
-    if (ring_idx < 0) return;
+    if (ring_idx < 0) return false;
 
     const std::int32_t victim = pick_victim_slot(pin);
+    if (victim < 0) return false;
     CacheSlotMeta& meta       = slots_[std::size_t(victim)];
     const bool was_occupied   = (meta.layer >= 0 && meta.expert >= 0);
     if (was_occupied) {
@@ -311,6 +323,7 @@ void ExpertOffloadManager::launch_promotion(std::int32_t layer_slot, std::int32_
     pr.layer   = layer_slot;
     pr.expert  = expert;
     ++stats_.promotions;
+    return true;
 }
 
 void ExpertOffloadManager::build_rehydrate_queue() {
@@ -371,26 +384,30 @@ void ExpertOffloadManager::build_rehydrate_queue() {
 
 void ExpertOffloadManager::pump_rehydrate_queue(std::uint64_t pin, cudaStream_t main_stream) {
     while (rehydrate_cursor_ < rehydrate_queue_.size() && find_free_promo_ring() >= 0) {
-        const SeedCandidate cand = rehydrate_queue_[rehydrate_cursor_++];
+        const SeedCandidate cand = rehydrate_queue_[rehydrate_cursor_];
         const auto& hexp         = host_exp_ptrs_[std::size_t(cand.layer)];
-        if (!hexp.w13) continue;
-        if (slot_of_[std::size_t(cand.layer)][std::size_t(cand.expert)] >= 0 ||
+        if (!hexp.w13 ||
+            slot_of_[std::size_t(cand.layer)][std::size_t(cand.expert)] >= 0 ||
             is_expert_promoting(cand.layer, cand.expert)) {
+            ++rehydrate_cursor_;
             continue;
         }
         // Only sync transfer_stream_ with main_stream when writing into an occupied slot;
         // empty slots have zero GPU readers.
-        launch_promotion(cand.layer, cand.expert, hexp, pin, main_stream);
-        main_stream = nullptr;  // already synced main_done_ once for this batch
+        if (!launch_promotion(cand.layer, cand.expert, hexp, pin, main_stream)) {
+            break;
+        }
+        ++rehydrate_cursor_;
     }
 }
 
 void ExpertOffloadManager::enqueue_pack_decode_inputs(const __nv_bfloat16* x_dev, std::int32_t M,
                                                       const std::int32_t* idx_dev,
-                                                      const float* wts_dev, cudaStream_t stream) {
+                                                      const float* wts_dev, cudaStream_t stream,
+                                                      std::int32_t max_k) {
     // 8 blocks * 256 threads = 2048 threads = exact 1-to-1 copy for M=8 (2048 uint4 = 32 KiB).
     pack_offload_xchg_kernel<<<8, 256, 0, stream>>>(idx_dev, wts_dev, x_dev, xchg_dev_->idx,
-                                                    xchg_dev_->wts, xchg_dev_->x_bf16, M);
+                                                    xchg_dev_->wts, xchg_dev_->x_bf16, M, max_k);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -429,7 +446,8 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
                                       float* y_shared_dev, const float* inj_dev, float* X_dev,
                                       cudaStream_t stream,
                                       const std::function<void()>& join_aux,
-                                      bool inputs_prepacked) {
+                                      bool inputs_prepacked,
+                                      kernels::MoeRoutingParams routing) {
     if (layer_slot < 0 || layer_slot >= kMaxLayerSlots) {
         throw std::out_of_range("ExpertOffloadManager::run_decode: invalid layer_slot");
     }
@@ -448,17 +466,18 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
     }
     poll_pending_promotion();
 
-    const int nslots = M * kTopK;
+    const int max_k  = int(routing.max_k());
+    const int nslots = M * max_k;
 
     // ------------------------------------------------------------------------- CPU-only mode
     if (mode_ == MoeOffloadMode::Cpu || (mode_ == MoeOffloadMode::Hybrid && cache_slots_ <= 0)) {
         if (!inputs_prepacked) {
-            enqueue_pack_decode_inputs(x_dev, M, idx_dev, wts_dev, stream);
+            enqueue_pack_decode_inputs(x_dev, M, idx_dev, wts_dev, stream, max_k);
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
         cpu_exec_->eval_decode(xchg_host_->x_bf16, M, xchg_host_->idx, xchg_host_->wts, host_exp,
-                               xchg_host_->y_cpu);
+                               xchg_host_->y_cpu, max_k);
         stats_.cpu_experts += static_cast<std::uint64_t>(nslots);
 
         if (join_aux) join_aux();
@@ -482,11 +501,14 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
 
         // First pass: pin existing cache hits so misses cannot evict them.
         for (int i = 0; i < nslots; ++i) {
-            const std::int32_t e  = xchg_host_->idx[i];
+            const std::int32_t e = xchg_host_->idx[i];
+            if (e < 0) continue;
             const std::int32_t sl = lslots[std::size_t(e)];
             if (sl >= 0) {
-                slots_[std::size_t(sl)].pin = pin;
-                slots_[std::size_t(sl)].lru = ++tick_;
+                auto& sm = slots_[std::size_t(sl)];
+                sm.pin   = pin;
+                sm.lru   = ++tick_;
+                if (sm.hits < 64u) ++sm.hits;
             }
         }
 
@@ -494,18 +516,27 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
         int miss_f_idx = 0;
         for (int i = 0; i < nslots; ++i) {
             const std::int32_t e = xchg_host_->idx[i];
+            if (e < 0) {
+                xchg_host_->gpu_idx[i] = -1;
+                continue;
+            }
             std::int32_t sl      = lslots[std::size_t(e)];
             if (sl >= 0) {
                 ++stats_.cache_hits;
             } else {
                 ++stats_.cache_misses;
                 sl = pick_victim_slot(pin);
+                if (sl < 0) {
+                    throw std::runtime_error(
+                        "ExpertOffloadManager: no unpinned cache slot available");
+                }
                 CacheSlotMeta& meta = slots_[std::size_t(sl)];
                 if (meta.layer >= 0 && meta.expert >= 0) {
                     slot_of_[std::size_t(meta.layer)][std::size_t(meta.expert)] = -1;
                 }
                 meta.layer  = static_cast<std::int16_t>(layer_slot);
                 meta.expert = static_cast<std::int16_t>(e);
+                meta.hits   = 1;
                 meta.pin    = pin;
                 meta.lru    = ++tick_;
                 lslots[std::size_t(e)] = sl;
@@ -546,10 +577,11 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
         }
 
         kernels::moe_up_decode(x_dev, M, xchg_dev_->gpu_idx, cache_view_, act_dev, /*pdl=*/false,
-                               stream);
+                               stream, routing);
         if (join_aux) join_aux();
         kernels::moe_down_combine_decode(act_dev, M, xchg_dev_->gpu_idx, wts_dev, cache_view_,
-                                         y_shared_dev, inj_dev, X_dev, /*pdl=*/false, stream);
+                                         y_shared_dev, inj_dev, X_dev, /*pdl=*/false, stream,
+                                         routing);
         return;
     }
 
@@ -558,7 +590,7 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
     // fully overlapped with CPU!) and cold misses (run in parallel on Ryzen 9 7950X3D AVX-512 BF16
     // cores, while a 4-deep async DMA ring promotes hot misses & post-prefill seeds on transfer_stream_).
     if (!inputs_prepacked) {
-        enqueue_pack_decode_inputs(x_dev, M, idx_dev, wts_dev, stream);
+        enqueue_pack_decode_inputs(x_dev, M, idx_dev, wts_dev, stream, max_k);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -566,7 +598,7 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
     auto& lslots = slot_of_[std::size_t(layer_slot)];
     auto& lfreq  = freq_[std::size_t(layer_slot)];
 
-    std::int32_t cpu_idx[kMaxM * kTopK];
+    std::int32_t cpu_idx[kMaxM * kMaxTopK];
     std::int32_t first_hit_slot = -1;
     int gpu_hit_count           = 0;
     int cpu_miss_count          = 0;
@@ -574,12 +606,20 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
     std::uint16_t promo_cand_f  = 0;
 
     for (int i = 0; i < nslots; ++i) {
-        const std::int32_t e  = xchg_host_->idx[i];
+        const std::int32_t e = xchg_host_->idx[i];
+        if (e < 0) {
+            xchg_host_->gpu_idx[i] = -1;
+            xchg_host_->gpu_wts[i] = 0.0f;
+            cpu_idx[i]             = -1;
+            continue;
+        }
         const std::int32_t sl = lslots[std::size_t(e)];
         if (sl >= 0) {
-            slots_[std::size_t(sl)].pin = pin;
-            slots_[std::size_t(sl)].lru = ++tick_;
-            xchg_host_->gpu_idx[i]      = sl;
+            auto& sm               = slots_[std::size_t(sl)];
+            sm.pin                 = pin;
+            sm.lru                 = ++tick_;
+            if (sm.hits < 64u) ++sm.hits;
+            xchg_host_->gpu_idx[i] = sl;
             xchg_host_->gpu_wts[i]      = xchg_host_->wts[i];
             cpu_idx[i]                  = -1;
             if (first_hit_slot < 0) first_hit_slot = sl;
@@ -609,21 +649,23 @@ void ExpertOffloadManager::run_decode(std::int32_t layer_slot, const __nv_bfloat
     // Launch BOTH GPU moe_up_decode AND moe_down_combine_decode (with y_shared) BEFORE CPU runs
     // so 100% of GPU hit compute finishes hidden behind CPU AVX-512 misses!
     if (gpu_hit_count > 0) {
-        for (int i = 0; i < nslots; ++i) {
-            if (xchg_host_->gpu_idx[i] < 0) xchg_host_->gpu_idx[i] = first_hit_slot;
+        if (routing.is_default_top8()) {
+            for (int i = 0; i < nslots; ++i) {
+                if (xchg_host_->gpu_idx[i] < 0) xchg_host_->gpu_idx[i] = first_hit_slot;
+            }
         }
         kernels::moe_up_decode(x_dev, M, xchg_dev_->gpu_idx, cache_view_, act_dev, /*pdl=*/false,
-                               stream);
+                               stream, routing);
         if (join_aux) join_aux();
         kernels::moe_down_combine_decode(act_dev, M, xchg_dev_->gpu_idx, xchg_dev_->gpu_wts,
                                          cache_view_, y_shared_dev, inj_dev, X_dev, /*pdl=*/false,
-                                         stream);
+                                         stream, routing);
     }
 
     // Run CPU misses on 7950X3D concurrently while RTX 4070 Ti Super finishes GPU hits + shared!
     if (cpu_miss_count > 0) {
         cpu_exec_->eval_decode(xchg_host_->x_bf16, M, cpu_idx, xchg_host_->wts, host_exp,
-                               xchg_host_->y_cpu);
+                               xchg_host_->y_cpu, max_k);
     }
 
     if (gpu_hit_count > 0 && cpu_miss_count > 0) {
@@ -656,7 +698,8 @@ void ExpertOffloadManager::run_prefill(std::int32_t layer_slot, const __nv_bfloa
                                        const kernels::MoePrefillWorkspace& prefill_ws,
                                        const kernels::MoeDecodeWorkspace& decode_ws,
                                        std::int32_t next_layer_slot,
-                                       const std::uint8_t* next_host_base, cudaStream_t stream) {
+                                       const std::uint8_t* next_host_base, cudaStream_t stream,
+                                       kernels::MoeRoutingParams routing) {
     if (T <= 0) return;
     if (layer_slot >= 0 && layer_slot < kMaxLayerSlots) {
         host_exp_ptrs_[std::size_t(layer_slot)] = host_exp;
@@ -667,15 +710,16 @@ void ExpertOffloadManager::run_prefill(std::int32_t layer_slot, const __nv_bfloa
     // AND preserve the warm decode LRU cache across multi-turn conversations!
     constexpr std::int32_t kShortPrefillMaxT = 96;
     if (T <= kShortPrefillMaxT) {
+        kernels::require_moe_decode_workspace(decode_ws, routing);
         for (std::int32_t t0 = 0; t0 < T; t0 += kMaxM) {
             const std::int32_t m = std::min<std::int32_t>(kMaxM, T - t0);
             kernels::moe_route_decode(router_logits_dev + std::size_t(t0) * std::size_t(router_ld),
-                                      router_ld, m, decode_ws.idx, decode_ws.wts, stream);
+                                      router_ld, m, decode_ws.idx, decode_ws.wts, stream, routing);
             run_decode(layer_slot, x_dev + std::size_t(t0) * kH, m, decode_ws.idx, decode_ws.wts,
                        decode_ws.act, host_exp,
                        y_shared_dev ? (y_shared_dev + std::size_t(t0) * kH) : nullptr,
                        inj_dev + std::size_t(t0) * dims::kStreams,
-                       X_dev + std::size_t(t0) * dims::kStreamHidden, stream);
+                       X_dev + std::size_t(t0) * dims::kStreamHidden, stream, {}, false, routing);
         }
         return;
     }
@@ -689,13 +733,16 @@ void ExpertOffloadManager::run_prefill(std::int32_t layer_slot, const __nv_bfloa
                 "ExpertOffloadManager::run_prefill: pool < 432 MiB and host experts not CUDA-mapped");
         }
         kernels::moe_prefill(x_dev, router_logits_dev, router_ld, T, uva_exp, y_shared_dev,
-                             inj_dev, X_dev, prefill_ws, stream);
+                             inj_dev, X_dev, prefill_ws, stream, routing);
         return;
     }
 
-    // Wait for any in-flight decode promotion once before repurposing pool_ for full-layer DMA.
+    // Wait for any in-flight decode promotion AND prior main-stream cache reads once before
+    // repurposing pool_ for full-layer DMA.
     if (!prefill_dirty_) {
         wait_pending_promotion();
+        CUDA_CHECK(cudaEventRecord(main_done_, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(transfer_stream_, main_done_, 0));
         prefetched_layer_[0] = -1;
         prefetched_layer_[1] = -1;
         prefill_toggle_      = 0;
@@ -719,6 +766,8 @@ void ExpertOffloadManager::run_prefill(std::int32_t layer_slot, const __nv_bfloa
             CUDA_CHECK(cudaStreamWaitEvent(stream, prefetch_done_[1], 0));
         } else {
             buf = prefill_toggle_;
+            CUDA_CHECK(cudaStreamWaitEvent(stream, prefetch_done_[buf], 0));
+            prefetched_layer_[buf] = -1;
             CUDA_CHECK(cudaStreamWaitEvent(stream, compute_done_[buf], 0));
             CUDA_CHECK(cudaMemcpyAsync(stages[buf], host_base, ExpertLayerLayout::kTotal,
                                        cudaMemcpyHostToDevice, stream));
@@ -744,7 +793,7 @@ void ExpertOffloadManager::run_prefill(std::int32_t layer_slot, const __nv_bfloa
 
     const kernels::Nvfp4Experts staged_exp = ExpertLayerLayout::bind(stages[buf]);
     kernels::moe_prefill(x_dev, router_logits_dev, router_ld, T, staged_exp, y_shared_dev, inj_dev,
-                         X_dev, prefill_ws, stream);
+                         X_dev, prefill_ws, stream, routing);
     if (layer_slot >= 0 && layer_slot < kMaxLayerSlots && mode_ == MoeOffloadMode::Hybrid &&
         cache_slots_ > 0) {
         CUDA_CHECK(cudaMemcpyAsync(xchg_host_->prefill_counts[layer_slot], prefill_ws.counts,

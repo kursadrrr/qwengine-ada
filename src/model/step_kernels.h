@@ -120,6 +120,8 @@ void step_greedy_draft_advance(const float* logits, int32_t vocab, const int32_t
 void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, const int32_t* vocab,
                      int32_t rows, int32_t k, uint8_t* dst_codes, __nv_bfloat16* dst_scales,
                      cudaStream_t s);
+void gather_bf16_rows(const __nv_bfloat16* src, const int32_t* vocab, int32_t rows, int32_t k,
+                      __nv_bfloat16* dst, cudaStream_t s);
 
 // Runtime directional ablation (rank-1 or rank-2 when dir2/weight2 non-null) on a 4-stream GR delta:
 //   X[t][s] += delta[t][s] - (*w1) * dot(d1, delta) * d1 - (*w2) * dot(d2, delta) * d2

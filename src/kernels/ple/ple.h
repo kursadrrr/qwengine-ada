@@ -13,6 +13,8 @@
 //   X  += out
 // All norms use eps 1e-6 with FP32 effective multipliers (1+w). The conv state is the last 9 c
 // vectors, BF16 [9][8192] oldest first (zero at sequence start).
+#include "core/model_dims.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -33,7 +35,7 @@ struct PleDeviceTable {
     std::int64_t multipliers[3]    = {};
     std::int64_t head_sizes[16]    = {};
     std::int64_t head_offsets[16]  = {};
-    std::int32_t eos               = 248046;
+    std::int32_t eos               = dims::kEosToken;
     float weight_scale             = 1.0f;
 };
 

@@ -39,51 +39,86 @@ struct Nvfp4Experts {
     const float* w2_factor            = nullptr;  // [256]
 };
 
-// ------------------------------------------------------------------------------------- decode
-// Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
+// Runtime MoE top-K and entropy-gated adaptive routing configuration.
+// Default (base_k=8, boost_k=8, entropy_threshold=-1.0f) selects the exact bit-identical
+// specialized top-8 kernels with zero overhead.
+struct MoeRoutingParams {
+    std::int32_t base_k     = dims::kTopK;
+    std::int32_t boost_k    = dims::kTopK;
+    float entropy_threshold = -1.0f;
 
-struct MoeDecodeWorkspace {
-    std::int32_t* idx   = nullptr;  // [8][8]
-    float* wts          = nullptr;  // [8][8]
-    __nv_bfloat16* act  = nullptr;  // [8][8][512]
+    [[nodiscard]] constexpr bool entropy_enabled() const noexcept {
+        return entropy_threshold >= 0.0f && boost_k > base_k;
+    }
+    [[nodiscard]] constexpr std::int32_t max_k() const noexcept {
+        return entropy_enabled() ? boost_k : base_k;
+    }
+    [[nodiscard]] constexpr bool is_default_top8() const noexcept {
+        return !entropy_enabled() && base_k == dims::kTopK;
+    }
 };
 
-std::size_t moe_decode_workspace_bytes();
-MoeDecodeWorkspace make_moe_decode_workspace(void* base);  // 256-byte aligned
+// ------------------------------------------------------------------------------------- decode
+// Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
+// Sized by max_top_k (<= 8: 66,048 B; 9..16: 132,096 B). Workspace aliases moe_decode over
+// moe_prefill inside Stage 3 at max_top_k=16 so runtime top_k changes require zero reallocation
+// and add 0 B VRAM.
 
-// Softmax + top-8 + renormalize over router_logits [M][router_ld] (router_ld = 257).
+struct MoeDecodeWorkspace {
+    std::int32_t* idx      = nullptr;  // [8][max_top_k]
+    float* wts             = nullptr;  // [8][max_top_k]
+    __nv_bfloat16* act     = nullptr;  // [8][max_top_k][512]
+    std::size_t bytes      = 0;
+    std::int32_t max_top_k = 0;
+};
+
+std::size_t moe_decode_workspace_bytes(std::int32_t max_top_k = dims::kMaxTopK);
+MoeDecodeWorkspace make_moe_decode_workspace(void* base,
+                                             std::int32_t max_top_k = dims::kMaxTopK);  // 256-byte aligned
+void require_moe_decode_workspace(const MoeDecodeWorkspace& ws, MoeRoutingParams routing);
+
+// Softmax + top-K (or entropy-gated adaptive base_k/boost_k) + renormalize over router_logits [M][router_ld].
+// Inactive slots (base_k..max_k-1 on low-entropy tokens) are written with idx = -1, wts = 0.0f.
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
-                      std::int32_t* idx, float* wts, cudaStream_t stream);
+                      std::int32_t* idx, float* wts, cudaStream_t stream,
+                      MoeRoutingParams routing = {});
 
-// Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][8][512].
+// Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][max_k][512].
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
-                   const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream);
+                   const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
+                   MoeRoutingParams routing = {});
 
 // Routed expert down + weighted sum + y_shared + 4-stream GR write into X FP32 [M][4][2048].
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
-                             const float* inj, float* X, bool pdl, cudaStream_t stream);
+                             const float* inj, float* X, bool pdl, cudaStream_t stream,
+                             MoeRoutingParams routing = {});
 
 // ------------------------------------------------------------------------------------- prefill
 // Prefill (eager, any T >= 1): expert-grouped BF16 tensor-core GEMMs over on-the-fly decoded NVFP4.
 
 struct MoePrefillWorkspace {
-    std::int32_t* idx        = nullptr;  // [T * 8]
-    float* wts               = nullptr;  // [T * 8]
+    std::int32_t* idx        = nullptr;  // [max_pairs]
+    float* wts               = nullptr;  // [max_pairs]
     std::int32_t* counts     = nullptr;  // [256]
     std::int32_t* tiles_n    = nullptr;  // [1]
     int4* tiles              = nullptr;  // [max_tiles]: {expert, pair_begin, count, 0}
-    std::int32_t* pair_token = nullptr;  // [T * 8]
-    std::int32_t* pair_dst   = nullptr;  // [T * 8]
-    __nv_bfloat16* act       = nullptr;  // [T * 8][512]
-    __nv_bfloat16* down      = nullptr;  // [T * 8][2048]
+    std::int32_t* pair_token = nullptr;  // [max_pairs]
+    std::int32_t* pair_dst   = nullptr;  // [max_pairs]
+    __nv_bfloat16* act       = nullptr;  // [max_pairs][512]
+    __nv_bfloat16* down      = nullptr;  // [max_pairs][2048]
+    std::int32_t max_pairs   = 0;
+    std::int32_t max_tiles   = 0;
 };
 
-std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);
-MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens);
+std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens,
+                                        std::int32_t max_top_k = dims::kTopK);
+MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens,
+                                               std::int32_t max_top_k = dims::kTopK);
 
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
-                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream);
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 MoeRoutingParams routing = {});
 
 }  // namespace qwengine::kernels

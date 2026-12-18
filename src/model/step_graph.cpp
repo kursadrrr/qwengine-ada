@@ -62,7 +62,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     }
     if (use_graphs_ && rt_.weights().has_offloaded_experts()) {
         use_graphs_ = false;
-        if (!rt_.has_loop()) {
+        if (!rt_.has_loop() && (!mtp_ || rt_.weights().mtp_experts_on_gpu())) {
             int32_t split = 0;
             while (split < dims::kLayers && rt_.weights().layer(split).experts_on_gpu) { ++split; }
             hybrid_graphs_      = true;
@@ -74,8 +74,9 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
                 dflash_ ? "DFlash2" : (mtp_ ? "MTP" : "head"));
         } else {
             spdlog::info(
-                "StepRunner: CUDA graphs disabled automatically for looped hybrid MoE offload ({}/40 GPU layers)",
-                rt_.weights().gpu_moe_layers());
+                "StepRunner: CUDA graphs disabled automatically for {} hybrid MoE offload ({}/40 GPU layers, MTP={})",
+                rt_.has_loop() ? "looped" : "offloaded-MTP", rt_.weights().gpu_moe_layers(),
+                mtp_ ? (rt_.weights().mtp_experts_on_gpu() ? "gpu" : "host") : "off");
         }
     }
     {
@@ -162,8 +163,7 @@ void StepRunner::warmup_graphs() {
     const bool draft_en         = mtp_ || dflash_;
     std::vector<int32_t> widths;
     if (dflash_) {
-        widths = hybrid_graphs_ ? std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8}
-                                : std::vector<int32_t>{1, 8};
+        widths = std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8};
     } else if (mtp_) {
         widths = {1, 2, 3, 4};
     } else {
@@ -266,7 +266,7 @@ void StepRunner::draft_tokens(int32_t rows, const int32_t* positions, int32_t ov
     Forward& fwd         = rt_.forward();
     Workspace& ws        = rt_.ws();
     const ModelWeights& w = rt_.weights();
-    const bool head      = w.draft_head().codes != nullptr;
+    const bool head      = w.draft_head().codes != nullptr || w.draft_head().bf16 != nullptr;
     const int32_t n      = head ? w.draft_head().n : dims::kVocab;
     if (head) {
         fwd.draft_head(ws.mix, rows, ws.logits, s);
@@ -289,7 +289,7 @@ void StepRunner::draft_and_advance(const int32_t* position, int32_t slot,
     Forward& fwd          = rt_.forward();
     Workspace& ws         = rt_.ws();
     const ModelWeights& w = rt_.weights();
-    const bool head       = w.draft_head().codes != nullptr;
+    const bool head       = w.draft_head().codes != nullptr || w.draft_head().bf16 != nullptr;
     const int32_t n       = head ? w.draft_head().n : dims::kVocab;
     if (head) {
         fwd.draft_head(ws.mix, 1, ws.logits, s);
@@ -561,6 +561,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
+    rt_.clear_last_rows();
     if (graph) {
         graph_slot->launch(s);
     } else if (hybrid_graph) {

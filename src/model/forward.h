@@ -83,6 +83,10 @@ struct ForwardContext {
     const DFlashWeights* dflash          = nullptr;
     const LoopWeights* loop              = nullptr;
     ExpertOffloadManager* offload        = nullptr;
+    kernels::MoeRoutingParams moe_routing{};
+    // Native checkpoint top_k (config.num_experts_per_tok) used by the MTP draft layer without
+    // entropy gating so MTP stays deterministic and matches the trained checkpoint routing.
+    kernels::MoeRoutingParams mtp_moe_routing{};
 };
 
 class Forward {
@@ -94,6 +98,9 @@ public:
 
     void set_workspace(Workspace& workspace) noexcept { ctx_.ws = &workspace; }
     void set_ablation(const RuntimeAblation* ablation) noexcept { ctx_.ablation = ablation; }
+    void set_moe_routing(const kernels::MoeRoutingParams& routing) noexcept {
+        ctx_.moe_routing = routing;
+    }
     // Optional prefill probe: called after stream sync right after attn_gr (kind=0) and mlp_gr (kind=1)
     // with ws.mix BF16 [T][2048] valid on device.
     void set_gr_read_hook(std::function<void(int32_t layer, int32_t kind, int32_t T)> hook) {

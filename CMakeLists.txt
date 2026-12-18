@@ -1,13 +1,13 @@
-# Modified for qwengine-ada (RTX 4070 Ti Super sm_89 + Blackwell sm_120a support). See NOTICE.
+# Modified for qwengine-ada / qwengine-a100 (Ampere sm_80, Ada sm_89, Blackwell sm_120a support). See NOTICE.
 cmake_minimum_required(VERSION 3.28)
 
-# Support NVIDIA Ada Lovelace (89, default for qwengine-ada) and Blackwell (120a).
+# Support NVIDIA Ampere (80), Ada Lovelace (89, default for qwengine-ada), and Blackwell (120a).
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures to build (89 or 120a)")
+  set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures to build (80, 89, or 120a)")
 endif()
-if(NOT (CMAKE_CUDA_ARCHITECTURES STREQUAL "89" OR CMAKE_CUDA_ARCHITECTURES STREQUAL "120a"))
+if(NOT (CMAKE_CUDA_ARCHITECTURES STREQUAL "80" OR CMAKE_CUDA_ARCHITECTURES STREQUAL "89" OR CMAKE_CUDA_ARCHITECTURES STREQUAL "120a"))
   message(FATAL_ERROR
-    "qwengine-ada supports CMAKE_CUDA_ARCHITECTURES=89 (Ada) or 120a (Blackwell); got "
+    "qwengine supports CMAKE_CUDA_ARCHITECTURES=80 (Ampere), 89 (Ada), or 120a (Blackwell); got "
     "'${CMAKE_CUDA_ARCHITECTURES}'")
 endif()
 
@@ -15,8 +15,10 @@ project(qwengine LANGUAGES C CXX CUDA)
 
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
   add_compile_definitions(QWENGINE_ENABLE_PDL=1 QWENGINE_TARGET_SM_120A=1)
-else()
+elseif(CMAKE_CUDA_ARCHITECTURES STREQUAL "89")
   add_compile_definitions(QWENGINE_ENABLE_PDL=0 QWENGINE_TARGET_SM_89=1)
+else()
+  add_compile_definitions(QWENGINE_ENABLE_PDL=0 QWENGINE_TARGET_SM_80=1)
 endif()
 
 # Enable host AVX-512 (incl. VBMI/BF16 on Zen 4 / 7950X3D) when compiling native C++ MoE/PLE kernels.

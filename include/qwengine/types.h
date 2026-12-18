@@ -5,8 +5,10 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -99,8 +101,113 @@ struct SpeculativeOptions {
     std::uint32_t max_lookup_drafts = 0;
 };
 
+struct MoeRoutingConfig {
+    // Fixed top-k when entropy gating is disabled (0 = inherit model config.json num_experts_per_tok,
+    // or explicit 8..16 override).
+    std::int32_t top_k = 0;
+    // Entropy-gated adaptive routing: when entropy_threshold >= 0 and H(p) >= entropy_threshold,
+    // route to entropy_boost_k experts; otherwise route to entropy_base_k experts (with zero extra
+    // weight reads on inactive slots).
+    std::int32_t entropy_base_k  = 8;
+    std::int32_t entropy_boost_k = 8;
+    float entropy_threshold      = -1.0F;
+
+    [[nodiscard]] constexpr bool is_explicit() const noexcept {
+        return top_k != 0 || entropy_threshold >= 0.0F;
+    }
+    [[nodiscard]] constexpr bool entropy_enabled() const noexcept {
+        return entropy_threshold >= 0.0F && entropy_boost_k > entropy_base_k;
+    }
+    [[nodiscard]] constexpr std::int32_t effective_base_k() const noexcept {
+        return entropy_threshold >= 0.0F ? entropy_base_k : (top_k > 0 ? top_k : 8);
+    }
+    [[nodiscard]] constexpr std::int32_t effective_max_k() const noexcept {
+        return entropy_threshold >= 0.0F
+                   ? (entropy_boost_k > entropy_base_k ? entropy_boost_k : entropy_base_k)
+                   : (top_k > 0 ? top_k : 8);
+    }
+    [[nodiscard]] constexpr bool equivalent_to(const MoeRoutingConfig& other) const noexcept {
+        return effective_base_k() == other.effective_base_k() &&
+               effective_max_k() == other.effective_max_k() &&
+               entropy_enabled() == other.entropy_enabled() &&
+               (!entropy_enabled() || entropy_threshold == other.entropy_threshold);
+    }
+    [[nodiscard]] friend constexpr bool operator==(const MoeRoutingConfig&,
+                                                   const MoeRoutingConfig&) noexcept = default;
+};
+
+struct MoeRoutingResolution {
+    MoeRoutingConfig config{};
+    bool invalid_env_topk         = false;
+    bool invalid_env_entropy_topk = false;
+};
+
+// Resolves MoE routing with precedence:
+//   1. Explicit CLI/API override (`requested.top_k != 0` or `requested.entropy_threshold >= 0`)
+//   2. Environment overrides (`QWENGINE_MOE_TOPK`, `QWENGINE_MOE_ENTROPY_TOPK`)
+//   3. Model `config.json` default (`num_experts_per_tok` in [8..16])
+[[nodiscard]] inline MoeRoutingResolution
+resolve_moe_routing(const MoeRoutingConfig& requested, std::int32_t model_top_k,
+                    const char* env_topk = nullptr, const char* env_entropy_topk = nullptr) {
+    if (model_top_k < 8 || model_top_k > 16) {
+        throw std::invalid_argument("resolve_moe_routing: model_top_k must be in [8, 16]");
+    }
+    if (requested.top_k != 0 && (requested.top_k < 8 || requested.top_k > 16)) {
+        throw std::invalid_argument("resolve_moe_routing: top_k must be 0 or in [8, 16]");
+    }
+    if (requested.entropy_threshold >= 0.0F) {
+        if (!std::isfinite(requested.entropy_threshold) || requested.entropy_base_k < 1 ||
+            requested.entropy_base_k > 16 || requested.entropy_boost_k < requested.entropy_base_k ||
+            requested.entropy_boost_k > 16) {
+            throw std::invalid_argument(
+                "resolve_moe_routing: entropy bounds invalid (expected 1<=base<=boost<=16, finite threshold>=0)");
+        }
+    }
+
+    MoeRoutingResolution res;
+    res.config = requested;
+
+    if (!requested.is_explicit()) {
+        if (env_topk && *env_topk) {
+            int k      = 0;
+            char extra = '\0';
+            if (std::sscanf(env_topk, "%d%c", &k, &extra) == 1 && k >= 8 && k <= 16) {
+                res.config.top_k = k;
+            } else {
+                res.invalid_env_topk = true;
+            }
+        }
+        if (env_entropy_topk && *env_entropy_topk) {
+            int base = 0, boost = 0;
+            float thresh = -1.0F;
+            char extra   = '\0';
+            if (std::sscanf(env_entropy_topk, "%d,%d,%f%c", &base, &boost, &thresh, &extra) == 3 &&
+                base >= 1 && base <= 16 && boost >= base && boost <= 16 &&
+                std::isfinite(thresh) && thresh >= 0.0F) {
+                res.config.entropy_base_k    = base;
+                res.config.entropy_boost_k   = boost;
+                res.config.entropy_threshold = thresh;
+            } else {
+                res.invalid_env_entropy_topk = true;
+            }
+        }
+    }
+
+    if (res.config.top_k == 0) {
+        res.config.top_k = model_top_k;
+    }
+    if (res.config.entropy_threshold < 0.0F) {
+        res.config.entropy_base_k  = res.config.top_k;
+        res.config.entropy_boost_k = res.config.top_k;
+    }
+    return res;
+}
+
 struct EngineOptions {
     std::filesystem::path model_dir;
+    // Optional overlay .safetensors file (overrides base dense BF16 and/or NVFP4 routed expert
+    // tensors matching base name, dtype, and shape).
+    std::filesystem::path overlay_path;
     // Optional DFlash2 block-diffusion draft checkpoint directory.
     // When set with backend=Auto or backend=DFlash, DFlash2 replaces MTP.
     std::filesystem::path dflash_dir;
@@ -130,8 +237,16 @@ struct EngineOptions {
     std::int32_t expert_cache_mb = -1;
     MoeOffloadMode moe_offload   = MoeOffloadMode::Auto;
     std::int32_t cpu_threads     = 0;
+    // Configurable / entropy-gated adaptive MoE routing (default fixed top-8).
+    MoeRoutingConfig moe_routing;
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
+    // Selective BF16: layers [dense_bf16_from..39] + final_mixer + lm_head stored as pure BF16 (999=off).
+    std::int32_t dense_bf16_from = 999;
+    // Host-mapped 2 MiB hugepage pinned QSA KV (keeps indexers in VRAM; unlocks 1M context in <1 GiB VRAM).
+    bool kv_host             = false;
+    // Hybrid tiered KV: keep first N tokens in full-speed VRAM and spill >=N to 2 MiB hugepage host RAM (0 = all host when kv_host).
+    std::uint32_t kv_vram_tokens = 0;
     std::uint32_t snapshots  = 6;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
@@ -213,6 +328,10 @@ struct ThinkingControlOptions {
     // Omitted means unlimited. Injected control tokens consume the total output budget but not
     // this model-origin budget.
     std::optional<std::uint32_t> budget;
+    // Harvest-only bypass: when true, disables all synthetic </think> control interventions
+    // (premature-EOS recovery, loop guard, semantic stagnation, soft-landing close, and budget
+    // close) so the raw policy runs uninterrupted.
+    bool disable_thinking_control = false;
 };
 
 struct ExecutionOptions {
@@ -220,6 +339,15 @@ struct ExecutionOptions {
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     ThinkingControlOptions thinking;
+    // Optional per-request MoE routing override (top_k / entropy-gated adaptive top-k).
+    std::optional<MoeRoutingConfig> moe_routing;
+    // Optional named state fork controls:
+    //   parent_snapshot : restore named snapshot before decoding/prefilling suffix
+    //   snapshot_tag    : save prompt-end state under this named snapshot tag
+    //   fork_from_prefix: save prompt-end state under an auto-generated snapshot id if snapshot_tag empty
+    std::optional<std::string> parent_snapshot;
+    std::optional<std::string> snapshot_tag;
+    bool fork_from_prefix = false;
 };
 
 struct OutputOptions {
@@ -393,6 +521,8 @@ struct PromptOptions {
     std::string chat_template_kwargs_json;
     // One JSON object per tool (OpenAI {"type":"function","function":{...}} form).
     std::vector<std::string> tool_jsons;
+    // When false, omits the trailing assistant generation prompt (e.g. for system-only snapshots).
+    bool add_generation_prompt = true;
 };
 
 struct PromptInput {
@@ -547,9 +677,33 @@ struct GenerationResult {
     std::optional<std::string> matched_stop_string;
     // Prompt tokens restored from a session snapshot / reused KV instead of prefilled.
     std::uint32_t reused_prompt_tokens = 0;
+    // Named snapshot id created for this request (when snapshot_tag / fork_from_prefix was set).
+    std::optional<std::string> snapshot_id;
+    // Milliseconds spent restoring a named fork snapshot (0 when none).
+    double state_restore_ms = 0.0;
     GenerationTimings timings;
     SpeculativeStats speculative;
     ThinkingBudgetStats thinking;
+};
+
+struct StateSnapshotInfo {
+    std::string snapshot_id;
+    std::int32_t position          = 0;
+    std::uint32_t reused_tokens    = 0;
+    std::uint32_t prefilled_tokens = 0;
+    std::string storage;  // "vram" or "pinned_ram"
+    std::size_t snapshot_bytes     = 0;
+    double prefill_ms              = 0.0;
+    double snapshot_ms             = 0.0;
+};
+
+struct TokenLogprobsResult {
+    std::vector<TokenId> token_ids;
+    // log P(token_ids[i] | token_ids[0..i-1]) for i in [start_idx, token_ids.size()).
+    std::vector<float> logprobs;
+    std::int32_t start_idx      = 1;
+    std::uint32_t reused_tokens = 0;
+    double elapsed_ms           = 0.0;
 };
 
 struct MemorySummary {

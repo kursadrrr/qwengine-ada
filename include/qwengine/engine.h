@@ -25,6 +25,7 @@ public:
 
     [[nodiscard]] const PromptSummary& summary() const noexcept;
     [[nodiscard]] const PromptPreparationStats& preparation_stats() const noexcept;
+    [[nodiscard]] const std::vector<TokenId>& token_ids() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
 
 private:
@@ -97,7 +98,23 @@ public:
                               OutputSink* sink                     = nullptr,
                               const CancellationView& cancellation = {});
 
+    // Named state forking API (~0.1 ms VRAM D2D GDN+PLE+KV restore for TTC / GRPO prefix branching).
+    // When `prompt` is nullopt, snapshots the current active sequence state.
+    StateSnapshotInfo create_state_snapshot(std::optional<PreparedPrompt> prompt,
+                                            std::string snapshot_id                     = {},
+                                            std::optional<std::string> parent_snapshot  = {});
+    [[nodiscard]] std::vector<StateSnapshotInfo> list_state_snapshots() const;
+    bool delete_state_snapshot(std::string_view snapshot_id);
+    void clear_state_snapshots();
+
+    // Exact FP32 per-token prefill logprobs: returns log P(token_ids[i] | token_ids[0..i-1])
+    // for all i in [start_idx, token_ids.size()).
+    TokenLogprobsResult compute_token_logprobs(std::vector<TokenId> token_ids,
+                                               std::int32_t start_idx                     = 1,
+                                               std::optional<MoeRoutingConfig> moe_routing = {});
+
     [[nodiscard]] const EngineOptions& options() const;
+    [[nodiscard]] std::uint32_t config_max_position_embeddings() const;
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;

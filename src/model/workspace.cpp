@@ -135,6 +135,9 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   stage_end    = std::max(stage_end, c.off);
 
   // Stage 2: QSA mixer + indexer score + split-K attention workspace.
+  // indexer_score_topk (writes selected/counts, uses score_ws) always completes before
+  // qsa_attention (reads selected/counts, uses attn_ws), so selected/counts/attn stay strictly
+  // outside the aliased [score_ws | attn_ws] scratch region (0 B extra VRAM at 1M ctx).
   c.off          = stage_base;
   w.qkv          = c.take<__nv_bfloat16>(T * dims::kQsaQkvRows);
   w.q            = c.take<__nv_bfloat16>(T * dims::kQsaAttnOut);
@@ -144,21 +147,37 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.selected     = c.take<int32_t>(T * dims::kIndexerTopBlocks);
   w.counts       = c.take<int32_t>(T);
   w.attn         = c.take<__nv_bfloat16>(T * dims::kQsaAttnOut);
+  const std::size_t qsa_scratch_base = c.off;
   w.score_ws_bytes = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
   w.score_ws     = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
+  const std::size_t score_end = c.off;
+  c.off          = qsa_scratch_base;
   w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
   w.attn_ws      = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
+  c.off          = std::max(score_end, c.off);
   stage_end      = std::max(stage_end, c.off);
 
-  // Stage 3: MoE routing, shared expert, and prefill grouped-GEMM workspace.
+  // Stage 3: MoE routing, shared expert, and mutually exclusive prefill / decode workspaces.
+  // moe_prefill (GPU prefill or offload T > 96) and moe_decode (decode/verify/offload T <= 96)
+  // never execute concurrently; aliasing moe_decode (sized for kMaxTopK=16 = 132,096 B) over
+  // moe_prefill (>= 335 KiB even at T=8) guarantees 0 B extra permanent VRAM and zero OOB under
+  // dynamic per-request moe_topk overrides up to 16.
   c.off      = stage_base;
   w.router   = c.take<float>(T * dims::kRouterRows);
   w.shared_h = c.take<__nv_bfloat16>(T * dims::kSharedInter);
   w.y_shared = c.take<float>(T * dims::kHidden);
+  const std::size_t moe_scratch_base = c.off;
   {
-    void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));
-    if (base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens);
+    void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens, o.moe_max_topk));
+    if (base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens, o.moe_max_topk);
   }
+  const std::size_t moe_prefill_end = c.off;
+  c.off = moe_scratch_base;
+  {
+    void* p = c.bytes(kernels::moe_decode_workspace_bytes(dims::kMaxTopK));
+    if (base) w.moe_decode = kernels::make_moe_decode_workspace(p, dims::kMaxTopK);
+  }
+  c.off = std::max(moe_prefill_end, c.off);
   stage_end = std::max(stage_end, c.off);
 
   // Stage 4: PLE (runs once before layer 1; prefill folds c_record_prefill inline before returning).
@@ -194,10 +213,6 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.stage_scratch_bytes = stage_end - stage_base;
 
   // Persistent small decode/verify buffers that outlive individual stages.
-  {
-    void* p = c.bytes(kernels::moe_decode_workspace_bytes());
-    if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
-  }
   w.c_record = c.take<__nv_bfloat16>(std::size_t(dims::kMaxStepTokens) * dims::kStreamHidden);
 
   if (o.has_mtp) {

@@ -58,6 +58,7 @@ inline constexpr int32_t kQsaMaxKeys = kIndexerTopBlocks * kIndexerBlock + kInde
 // Mixture of experts.
 inline constexpr int32_t kExperts = 256;
 inline constexpr int32_t kTopK = 8;
+inline constexpr int32_t kMaxTopK = 16;
 inline constexpr int32_t kExpertInter = 512;
 inline constexpr int32_t kSharedInter = 512;
 inline constexpr int32_t kRouterRows = kExperts + 1;  // router | shared-expert gate

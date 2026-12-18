@@ -99,7 +99,10 @@ private:
 } // namespace
 
 GenerationService::GenerationService(ServeOptions options) : options_(std::move(options)) {
-    engine_           = std::make_unique<qwengine::Engine>(options_.engine);
+    engine_ = std::make_unique<qwengine::Engine>(options_.engine);
+    if (!options_.engine.overlay_path.empty()) {
+        overlay_sha256_ = compute_overlay_sha256_hex(options_.engine.overlay_path);
+    }
     request_capacity_ = std::make_shared<RequestCapacity>(
         1U + static_cast<std::size_t>(options_.engine.max_pending_requests));
 }
@@ -219,6 +222,90 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         result = prepared.generation.wait(output_sink.get(), cancellation);
     } catch (const qwengine::RequestError& exception) { throw_request_error(exception); }
     return make_generation_outcome(std::move(result), prepared.prepare_seconds);
+}
+
+qwengine::StateSnapshotInfo GenerationService::create_state_snapshot(
+    const GenerationRequest* request, const std::vector<qwengine::TokenId>* prefix_tokens,
+    std::string snapshot_id, std::optional<std::string> parent_snapshot) {
+    try {
+        std::optional<qwengine::PreparedPrompt> prepared;
+        if (prefix_tokens != nullptr) {
+            prepared = engine_->prepare_tokens(*prefix_tokens, /*allow_prefix_reuse=*/true);
+        } else if (request != nullptr) {
+            const ResolvedPromptSemantics semantics = resolve_prompt_semantics(*request, options_);
+            qwengine::PromptInput input             = to_prompt_input(*request, semantics);
+            if (!input.messages.empty() &&
+                (input.messages.back().role == qwengine::ChatRole::System ||
+                 input.messages.back().role == qwengine::ChatRole::Developer ||
+                 input.messages.back().role == qwengine::ChatRole::Assistant)) {
+                input.options.add_generation_prompt = false;
+            }
+            prepared                                = engine_->prepare(std::move(input));
+        }
+        return engine_->create_state_snapshot(std::move(prepared), std::move(snapshot_id),
+                                              std::move(parent_snapshot));
+    } catch (const ApiException&) {
+        throw;
+    } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_request");
+    }
+}
+
+std::vector<qwengine::StateSnapshotInfo> GenerationService::list_state_snapshots() const {
+    try {
+        return engine_->list_state_snapshots();
+    } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    }
+}
+
+bool GenerationService::delete_state_snapshot(std::string_view snapshot_id) {
+    try {
+        return engine_->delete_state_snapshot(snapshot_id);
+    } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    }
+}
+
+void GenerationService::clear_state_snapshots() {
+    try {
+        engine_->clear_state_snapshots();
+    } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    }
+}
+
+qwengine::TokenLogprobsResult GenerationService::compute_token_logprobs(
+    std::vector<qwengine::TokenId> token_ids, std::int32_t start_idx,
+    std::optional<qwengine::MoeRoutingConfig> moe_routing) {
+    try {
+        return engine_->compute_token_logprobs(std::move(token_ids), start_idx,
+                                               std::move(moe_routing));
+    } catch (const ApiException&) {
+        throw;
+    } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_request");
+    }
+}
+
+qwengine::TokenLogprobsResult GenerationService::compute_chat_token_logprobs(
+    const GenerationRequest& request, std::int32_t start_idx) {
+    try {
+        const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+        qwengine::PromptInput input             = to_prompt_input(request, semantics);
+        qwengine::PreparedPrompt prompt         = engine_->prepare(std::move(input));
+        return engine_->compute_token_logprobs(prompt.token_ids(), start_idx, request.moe_routing);
+    } catch (const ApiException&) {
+        throw;
+    } catch (const qwengine::RequestError& exception) {
+        throw_request_error(exception);
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_prompt");
+    }
 }
 
 void GenerationService::warmup() {

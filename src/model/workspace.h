@@ -24,6 +24,7 @@ struct WorkspaceOptions {
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
   bool has_loop = false;       // allocate recurrent-depth loop buffers
   int32_t loop_rank = 128;     // max(entry_rank, mixer_rank)
+  int32_t moe_max_topk = 8;    // max active MoE experts per token for prefill scratch [8..16]
 };
 
 struct Workspace {

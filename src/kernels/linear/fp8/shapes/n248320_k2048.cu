@@ -8,8 +8,14 @@ constexpr auto kKind = LinearEpilogue::StoreF32;
 using Gemv = Fp8GemvSchedule<8, 2, 16, 4, Fp8CodeCache::EvictFirst, 2, 2>;
 
 template <int Tile>
+#if defined(QWENGINE_TARGET_SM_80)
+using KSplit = Fp8A16KSplitSchedule<(Tile <= 8 ? 8 : (Tile <= 24 ? 8 : 4)), Tile, Tile <= 8 ? 2 : 2,
+                                    Fp8A16KSplitCache::Default, Fp8A16KSplitCache::EvictFirst,
+                                    Fp8A16KSplitActivationStage::ActiveOnly, Tile <= 8 ? 2 : 1>;
+#else
 using KSplit = Fp8A16KSplitSchedule<(Tile <= 8 ? 8 : (Tile <= 24 ? 8 : 4)), Tile, Tile <= 8 ? 1 : 2,
                                     Fp8A16KSplitCache::Default, Fp8A16KSplitCache::EvictFirst>;
+#endif
 
 using Main128 = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
 using Tail64  = Fp8A16GemmSchedule<128, 64, 64, 64, 16, 2, 2>;

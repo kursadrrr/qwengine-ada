@@ -69,7 +69,13 @@ void expect_f(double got, double want, const char* what) {
 
 ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) {
     const json root = read_json(model_dir / "config.json");
-    const json& c   = root.contains("text_config") ? root.at("text_config") : root;
+    if (!root.is_object()) fail("config.json must be a JSON object");
+    const json* text_cfg = nullptr;
+    if (const auto it = root.find("text_config"); it != root.end() && !it->is_null()) {
+        if (!it->is_object()) fail("'text_config' must be a JSON object");
+        text_cfg = &(*it);
+    }
+    const json& c = text_cfg ? *text_cfg : root;
 
     ModelConfig cfg;
     cfg.hidden        = get<std::int32_t>(c, "hidden_size");
@@ -120,11 +126,42 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     expect(cfg.qsa_heads, kQsaHeads, "num_attention_heads");
     expect(cfg.qsa_kv_heads, kQsaKvHeads, "num_key_value_heads");
     expect(cfg.qsa_head_dim, kQsaHeadDim, "head_dim");
-    const json& rope = c.contains("rope_parameters") ? c.at("rope_parameters") : c;
-    cfg.rope_theta   = get<float>(rope, "rope_theta");
-    const double partial = rope.contains("partial_rotary_factor")
-                               ? get<double>(rope, "partial_rotary_factor")
-                               : get<double>(c, "partial_rotary_factor");
+    const json* rope_obj = nullptr;
+    if (const auto it = c.find("rope_parameters"); it != c.end() && !it->is_null()) {
+        if (!it->is_object()) fail("'rope_parameters' must be a JSON object");
+        rope_obj = &(*it);
+    }
+    const json& rope = rope_obj ? *rope_obj : c;
+    auto validate_rope_cfg = [](const json& obj, const char* label) {
+        for (const char* k : {"rope_type", "type"}) {
+            if (const auto it = obj.find(k); it != obj.end() && !it->is_null()) {
+                if (!it->is_string()) fail(std::string(label) + "." + k + " must be a string");
+                const std::string rt = it->get<std::string>();
+                if (rt != "default" && rt != "mrope") {
+                    fail(std::string("unsupported ") + label + "." + k + " '" + rt +
+                         "', qwengine supports only 'default'/'mrope'");
+                }
+            }
+        }
+        if (const auto it = obj.find("factor"); it != obj.end() && !it->is_null()) {
+            const double factor = get<double>(obj, "factor");
+            expect_f(factor, 1.0, (std::string(label) + ".factor").c_str());
+        }
+    };
+    if (rope_obj != nullptr) {
+        validate_rope_cfg(*rope_obj, "rope_parameters");
+    }
+    if (const auto it = c.find("rope_scaling"); it != c.end() && !it->is_null()) {
+        if (!it->is_object()) fail("'rope_scaling' must be a JSON object");
+        validate_rope_cfg(*it, "rope_scaling");
+    }
+    cfg.rope_theta = (rope.contains("rope_theta") && !rope.at("rope_theta").is_null())
+                         ? get<float>(rope, "rope_theta")
+                         : get<float>(c, "rope_theta");
+    const double partial =
+        (rope.contains("partial_rotary_factor") && !rope.at("partial_rotary_factor").is_null())
+            ? get<double>(rope, "partial_rotary_factor")
+            : get<double>(c, "partial_rotary_factor");
     cfg.rotary_dim = static_cast<std::int32_t>(std::lround(partial * cfg.qsa_head_dim));
     expect_f(cfg.rope_theta, kRopeTheta, "rope_theta");
     expect(cfg.rotary_dim, kQsaRotaryDim, "rotary dims");
@@ -145,7 +182,10 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     cfg.expert_inter   = get<std::int32_t>(c, "moe_intermediate_size");
     cfg.shared_inter   = get<std::int32_t>(c, "shared_expert_intermediate_size");
     expect(cfg.experts, kExperts, "num_experts");
-    expect(cfg.top_k, kTopK, "num_experts_per_tok");
+    if (cfg.top_k < kTopK || cfg.top_k > kMaxTopK) {
+        fail("num_experts_per_tok is " + std::to_string(cfg.top_k) + ", qwengine requires [" +
+             std::to_string(kTopK) + ", " + std::to_string(kMaxTopK) + "]");
+    }
     if (!cfg.norm_topk_prob) fail("norm_topk_prob must be true");
     expect(cfg.expert_inter, kExpertInter, "moe_intermediate_size");
     expect(cfg.shared_inter, kSharedInter, "shared_expert_intermediate_size");
@@ -165,6 +205,22 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     if (const auto it = c.find("mtp"); it != c.end() && it->is_object()) {
         cfg.mtp_rope_theta = get_or<float>(*it, "rope_theta", cfg.rope_theta);
     }
+    expect_f(cfg.mtp_rope_theta, kRopeTheta, "mtp.rope_theta");
+
+    // Always capture the base model EOS id from config.json (text_config.eos_token_id = 248044)
+    // BEFORE reading generation_config.json (which puts <|im_end|>=248046 first), because PLE
+    // n-gram hashing uses the base model EOS id as its sequence-start / reset sentinel.
+    if (const auto it = c.find("eos_token_id"); it != c.end() && !it->is_null()) {
+        if (it->is_number_integer()) {
+            cfg.ple_eos_token_id = it->get<std::int32_t>();
+        } else if (it->is_array() && !it->empty() && it->at(0).is_number_integer()) {
+            cfg.ple_eos_token_id = it->at(0).get<std::int32_t>();
+        } else {
+            fail("eos_token_id must be an integer or non-empty integer array");
+        }
+    } else {
+        cfg.ple_eos_token_id = kEosToken;
+    }
 
     const auto gen_path = model_dir / "generation_config.json";
     if (std::filesystem::exists(gen_path)) {
@@ -182,7 +238,7 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
         cfg.sampling.top_k       = get_or<std::int32_t>(g, "top_k", 20);
     }
     if (cfg.eos_token_ids.empty()) {
-        cfg.eos_token_ids = {get<std::int32_t>(c, "eos_token_id")};
+        cfg.eos_token_ids = {cfg.ple_eos_token_id};
     }
     return cfg;
 }

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -20,6 +21,14 @@ namespace qwengine::model {
 namespace {
 
 constexpr int32_t kDefaultDraftVocab = 32768;
+
+kernels::MoeRoutingParams to_kernel_routing(const MoeRoutingConfig& cfg) {
+    kernels::MoeRoutingParams p;
+    p.base_k            = cfg.effective_base_k();
+    p.boost_k           = cfg.effective_max_k();
+    p.entropy_threshold = cfg.entropy_enabled() ? cfg.entropy_threshold : -1.0f;
+    return p;
+}
 
 }  // namespace
 
@@ -77,17 +86,41 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             if (n > 0) options_.cpu_threads = n;
         }
     }
+    // Resolve MoE top-K / entropy-gated adaptive routing:
+    // explicit CLI/options override > env overrides > checkpoint config.json num_experts_per_tok.
+    {
+        const char* env_topk         = std::getenv("QWENGINE_MOE_TOPK");
+        const char* env_entropy_topk = std::getenv("QWENGINE_MOE_ENTROPY_TOPK");
+        const MoeRoutingResolution resolved =
+            resolve_moe_routing(options_.moe_routing, config_.top_k, env_topk, env_entropy_topk);
+        if (resolved.invalid_env_topk && env_topk) {
+            spdlog::warn("ignoring invalid QWENGINE_MOE_TOPK='{}' (expected integer in [{},{}])",
+                         env_topk, dims::kTopK, dims::kMaxTopK);
+        }
+        if (resolved.invalid_env_entropy_topk && env_entropy_topk) {
+            spdlog::warn("ignoring invalid QWENGINE_MOE_ENTROPY_TOPK='{}' (expected BASE,BOOST,THRESH)",
+                         env_entropy_topk);
+        }
+        options_.moe_routing = resolved.config;
+    }
+    moe_routing_ = options_.moe_routing;
 
     // Pre-calculate exact VRAM requirements of state + workspace + draft head + expert offload pool
     // so ModelWeights::load can auto-fit the maximum number of GPU-resident MoE layers cleanly.
+    const bool kv_on_host = options_.kv_host || []() {
+        const char* e = std::getenv("QWENGINE_KV_HOST");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
     StateOptions pre_sopt;
-    pre_sopt.max_context = options_.max_context;
-    pre_sopt.kv_format   = options_.kv;
-    pre_sopt.has_mtp     = options_.mtp;
-    pre_sopt.has_dflash  = has_dflash;
-    pre_sopt.loop_passes = (!options_.loop_dir.empty() && options_.loop_depth > 1)
-                               ? options_.loop_depth
-                               : 1;
+    pre_sopt.max_context    = options_.max_context;
+    pre_sopt.kv_format      = options_.kv;
+    pre_sopt.has_mtp        = options_.mtp;
+    pre_sopt.has_dflash     = has_dflash;
+    pre_sopt.loop_passes    = (!options_.loop_dir.empty() && options_.loop_depth > 1)
+                                  ? options_.loop_depth
+                                  : 1;
+    pre_sopt.kv_on_host     = kv_on_host;
+    pre_sopt.kv_vram_tokens = options_.kv_vram_tokens;
     const std::size_t pre_state_bytes = ModelState::device_bytes(pre_sopt);
     const int32_t pre_cap =
         ((options_.max_context + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens) *
@@ -96,21 +129,43 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     pre_wsopt.max_tokens = options_.prefill_chunk;
     pre_wsopt.logit_rows = options_.logit_rows;
     pre_wsopt.max_blocks = (pre_cap + 3) / 4;
-    pre_wsopt.dense_bf16 = options_.dense_bf16;
+    const bool any_dense_bf16 = options_.dense_bf16 || (options_.dense_bf16_from <= dims::kLayers);
+    pre_wsopt.dense_bf16 = any_dense_bf16;
     pre_wsopt.has_mtp    = options_.mtp || options_.reserve_ablation_ws;
     pre_wsopt.has_dflash = has_dflash;
     pre_wsopt.has_loop   = !options_.loop_dir.empty() && options_.loop_depth != 1;
+    pre_wsopt.moe_max_topk = std::max(moe_routing_.effective_max_k(), config_.top_k);
     const std::size_t pre_ws_bytes = WorkspaceBuffer::device_bytes(pre_wsopt);
 
-    const std::uint64_t draft_est  = (options_.mtp || (has_dflash && options_.dflash_use_draft_head))
-                                         ? (68ull << 20)
-                                         : 0ull;
-    const std::uint64_t dflash_est = has_dflash ? (512ull << 20) : 0ull;
+    std::uint64_t draft_est = 0;
+    if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
+        std::int32_t draft_vocab_est = kDefaultDraftVocab;
+        std::error_code ec;
+        const auto vbytes = std::filesystem::file_size(options_.model_dir / "draft-vocab.bin", ec);
+        if (!ec && (vbytes == 32768 * sizeof(int32_t) || vbytes == 49152 * sizeof(int32_t))) {
+            draft_vocab_est = static_cast<int32_t>(vbytes / sizeof(int32_t));
+        } else if (has_dflash) {
+            if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
+                const int v = std::atoi(env);
+                if (v == 32768 || v == 49152) draft_vocab_est = v;
+            }
+        }
+        const std::uint64_t row_bytes = any_dense_bf16
+                                            ? (std::uint64_t(dims::kHidden) * sizeof(__nv_bfloat16))
+                                            : std::uint64_t(dims::kHidden);
+        draft_est = std::uint64_t(draft_vocab_est) * row_bytes + (4ull << 20);
+    }
+    const std::uint64_t dflash_est =
+        has_dflash ? (options_.dense_bf16 ? (780ull << 20) : (512ull << 20)) : 0ull;
     // Account for cuBLASLt handle, StepRunner, segmented CUDA graphs, and driver headroom
     // (matches kAutoHeadroom=448 MiB + ~32 MiB cuBLASLt so we pack the maximum integer GPU MoE
     // layers while still guaranteeing >= 900 MiB double-buffered offload pool).
     const std::uint64_t safety_est = 480ull << 20;
-    const std::uint64_t dense_est  = options_.dense_bf16 ? (6900ull << 20) : (2400ull << 20);
+    const std::uint64_t dense_est  = options_.dense_bf16
+        ? (4700ull << 20)
+        : (options_.dense_bf16_from <= dims::kLayers
+               ? ((2400ull + std::uint64_t(dims::kLayers - std::max(0, options_.dense_bf16_from)) * 46ull + 520ull) << 20)
+               : (2400ull << 20));
     const std::uint64_t full_exp   = (std::uint64_t(dims::kLayers) + (options_.mtp ? 1u : 0u)) *
                                      ExpertLayerLayout::kTotal;
 
@@ -138,8 +193,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 
     try {
         SafetensorsModel sf(options_.model_dir);
+        if (!options_.overlay_path.empty()) {
+            const std::size_t replaced = sf.apply_overlay(options_.overlay_path);
+            spdlog::info("applied dense overlay {} ({} tensor overrides)",
+                         options_.overlay_path.string(), replaced);
+        }
         WeightsOptions wopt;
         wopt.dense_bf16         = options_.dense_bf16;
+        wopt.dense_bf16_from    = options_.dense_bf16_from;
+        wopt.keep_lm_head_fp8   = false;
         wopt.load_mtp_experts   = options_.mtp;
         wopt.read_threads       = options_.read_threads;
         wopt.gpu_moe_layers     = options_.gpu_moe_layers;
@@ -204,14 +266,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
                     sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
             }
-            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
-                         double(vocab.size()) * dims::kHidden / double(1 << 20),
+            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB {}){}", vocab.size(),
+                         double(weights_.draft_head().bf16 ? 2 : 1) * double(vocab.size()) *
+                             dims::kHidden / double(1 << 20),
+                         weights_.draft_head().bf16 ? "BF16" : "FP8",
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
-        const int32_t eos =
-            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-        ple_store_ = std::make_unique<io::PleStore>(sf, eos);
+        const int32_t eos = config_.ple_eos_token_id;
+        ple_store_        = std::make_unique<io::PleStore>(sf, eos);
 
         StateOptions sopt;
         sopt.max_context     = options_.max_context;
@@ -221,18 +284,21 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.loop_passes     = loop_weights_.num_passes();
         sopt.loop_core_start = loop_weights_.core_start();
         sopt.loop_core_end   = loop_weights_.core_end();
+        sopt.kv_on_host      = kv_on_host;
+        sopt.kv_vram_tokens  = options_.kv_vram_tokens;
         state_               = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
         wsopt.logit_rows = options_.logit_rows;
         wsopt.max_blocks = (state_->capacity() + 3) / 4;
-        wsopt.dense_bf16 = options_.dense_bf16;
+        wsopt.dense_bf16 = any_dense_bf16;
         wsopt.has_mtp    = options_.mtp || options_.reserve_ablation_ws;
         wsopt.has_dflash = has_dflash;
         wsopt.has_loop   = loop_weights_.loaded();
         wsopt.loop_rank  = std::max(loop_weights_.config().entry_rank,
                                     loop_weights_.config().mixer_rank);
+        wsopt.moe_max_topk = std::max(moe_routing_.effective_max_k(), config_.top_k);
         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
@@ -359,6 +425,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
     ctx.loop             = loop_weights_.loaded() ? &loop_weights_ : nullptr;
     ctx.offload          = expert_offload_.get();
+    ctx.moe_routing      = to_kernel_routing(moe_routing_);
+    ctx.mtp_moe_routing  = kernels::MoeRoutingParams{config_.top_k, config_.top_k, -1.0f};
     forward_             = std::make_unique<Forward>(ctx);
 
     reset_sequence();
@@ -383,11 +451,30 @@ ModelRuntime::~ModelRuntime() {
     }
 }
 
+void ModelRuntime::set_moe_routing(const MoeRoutingConfig& cfg) {
+    MoeRoutingConfig resolved = cfg;
+    if (resolved.top_k == 0) {
+        resolved.top_k = config_.top_k;
+    }
+    const int32_t bk = resolved.effective_base_k();
+    const int32_t mk = resolved.effective_max_k();
+    if (bk < 1 || bk > dims::kMaxTopK || mk < bk || mk > dims::kMaxTopK) {
+        throw std::invalid_argument("set_moe_routing: top_k values must satisfy 1 <= base_k <= max_k <= 16");
+    }
+    if (resolved.entropy_threshold < 0.0F) {
+        resolved.entropy_base_k  = resolved.top_k;
+        resolved.entropy_boost_k = resolved.top_k;
+    }
+    moe_routing_ = resolved;
+    if (forward_) {
+        forward_->set_moe_routing(to_kernel_routing(moe_routing_));
+    }
+}
+
 void ModelRuntime::reset_sequence() {
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     state_->reset(stream_);
-    const int32_t eos =
-        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    const int32_t eos = config_.ple_eos_token_id;
     history_       = io::NgramHistory::start(eos);
     position_      = 0;
     rope_delta_    = 0;
@@ -462,10 +549,10 @@ uint32_t ModelRuntime::next_seq() {
 }
 
 void ModelRuntime::commit(std::span<const int32_t> tokens) {
-    const int32_t eos =
-        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    const int32_t eos = config_.ple_eos_token_id;
     history_ = history_.advanced(tokens.data(), int(tokens.size()), eos);
     position_ += int32_t(tokens.size());
+    last_rows_ = 0;
     note_dflash_tokens(tokens);
 }
 
@@ -480,11 +567,15 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
-        // Snapshot hooks align to exact 4096-token (or larger prefill_chunk multiple) boundaries.
+        // Snapshot hooks align to exact 4096-token (or larger prefill_chunk multiple) boundaries,
+        // or 512-token boundaries below 8192 when fine_snapshots is enabled for prefix reuse.
         if (hooks && hooks->after_chunk) {
             const int32_t snap_step =
-                options_.prefill_chunk > 4096 ? ((options_.prefill_chunk + 4095) / 4096) * 4096
-                                              : 4096;
+                (hooks->fine_snapshots && position_ < 8192)
+                    ? 512
+                    : (options_.prefill_chunk > 4096
+                           ? ((options_.prefill_chunk + 4095) / 4096) * 4096
+                           : 4096);
             T = std::min(T, snap_step - position_ % snap_step);
         }
         const bool last     = done + std::size_t(T) == tokens.size();
@@ -591,6 +682,9 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         }
     }
 
+    // Clear last_rows_ before embed() overwrites w.X so a mid-chunk exception cannot leave
+    // stale hidden rows visible to save_last_hidden_to().
+    last_rows_ = 0;
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {
         CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -628,6 +722,20 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                 mio.T             = cols;
                 mio.tokens        = w.tokens + 1;
                 mio.last_position = p0 + cols - 1;
+                if (!has_next && has_mrope && io.mrope_positions != nullptr) {
+                    // Repack [3][T] -> [3][cols] so MTP QSA/indexer read stride-cols MRoPE planes.
+                    CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    int32_t* m_repack = stage;
+                    std::memcpy(m_repack, mm->mrope_t.data() + p0,
+                                sizeof(int32_t) * std::size_t(cols));
+                    std::memcpy(m_repack + cols, mm->mrope_h.data() + p0,
+                                sizeof(int32_t) * std::size_t(cols));
+                    std::memcpy(m_repack + 2 * cols, mm->mrope_w.data() + p0,
+                                sizeof(int32_t) * std::size_t(cols));
+                    CUDA_CHECK(cudaMemcpyAsync(w.mrope_positions, m_repack,
+                                               sizeof(int32_t) * std::size_t(3 * cols),
+                                               cudaMemcpyHostToDevice, stream_));
+                }
                 forward_->mtp_layer_prefill(w.X, mio, stream_);
             }
         }
@@ -637,8 +745,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-    const int32_t eos =
-        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    const int32_t eos = config_.ple_eos_token_id;
     history_   = history_.advanced(tokens, T, eos);
     position_ += T;
     if (has_mrope) {
@@ -647,23 +754,17 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     } else {
         max_mrope_pos_ = position_ + rope_delta_ - 1;
     }
-    last_rows_ = T;
+    last_rows_ = early_stop ? 0 : T;
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
 }
 
 std::size_t ModelRuntime::snapshot_bytes() const {
-    std::size_t total = 0;
-    for (const auto& r : state_->snapshot_regions()) total += (r.bytes + 255) / 256 * 256;
-    return total;
+    return state_->non_pos_snapshot_bytes();
 }
 
 void ModelRuntime::snapshot_to(void* host) const {
-    auto* dst = static_cast<unsigned char*>(host);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (const auto& r : state_->snapshot_regions()) {
-        CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
-        dst += (r.bytes + 255) / 256 * 256;
-    }
+    state_->copy_non_pos_state(host, cudaMemcpyDeviceToHost, stream_);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
@@ -672,12 +773,8 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
     if (position < 0 || position > options_.max_context) {
         throw std::out_of_range("snapshot position");
     }
-    const auto* src = static_cast<const unsigned char*>(host);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (const auto& r : state_->snapshot_regions()) {
-        CUDA_CHECK(cudaMemcpyAsync(r.data, src, r.bytes, cudaMemcpyHostToDevice, stream_));
-        src += (r.bytes + 255) / 256 * 256;
-    }
+    state_->restore_non_pos_state(host, cudaMemcpyHostToDevice, stream_);
     const kernels::GdnStepControl control{0, 0, 0, 0};
     CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
                                cudaMemcpyHostToDevice, stream_));
@@ -687,6 +784,93 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
     rope_delta_    = rope_delta;
     max_mrope_pos_ = position + rope_delta - 1;
     last_rows_     = 0;
+}
+
+void ModelRuntime::snapshot_to_device(void* dev) const {
+    state_->copy_non_pos_state(dev, cudaMemcpyDeviceToDevice, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void ModelRuntime::restore_from_device(const void* dev, int32_t position,
+                                       const io::NgramHistory& history, int32_t rope_delta) {
+    if (position < 0 || position > options_.max_context) {
+        throw std::out_of_range("snapshot position");
+    }
+    state_->restore_non_pos_state(dev, cudaMemcpyDeviceToDevice, stream_);
+    const kernels::GdnStepControl control{0, 0, 0, 0};
+    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    position_      = position;
+    history_       = history;
+    rope_delta_    = rope_delta;
+    max_mrope_pos_ = position + rope_delta - 1;
+    last_rows_     = 0;
+}
+
+bool ModelRuntime::save_last_hidden_to(void* dst, bool dst_on_device) const {
+    if (last_rows_ <= 0 || !dst) return false;
+    const float* src = workspace_->get().X + std::size_t(last_rows_ - 1) * dims::kStreamHidden;
+    CUDA_CHECK(cudaMemcpyAsync(dst, src, last_hidden_bytes(),
+                               dst_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost,
+                               stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return true;
+}
+
+void ModelRuntime::restore_last_hidden_from(const void* src, bool src_on_device) {
+    if (!src) return;
+    CUDA_CHECK(cudaMemcpyAsync(workspace_->get().X, src, last_hidden_bytes(),
+                               src_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+                               stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    last_rows_ = 1;
+}
+
+std::size_t ModelRuntime::position_prefix_bytes(int32_t position) const {
+    return state_->position_prefix_bytes(position);
+}
+
+void ModelRuntime::snapshot_position_prefix_to(void* dst, int32_t position,
+                                               bool dst_on_device) const {
+    state_->copy_position_prefix(position, dst,
+                                 dst_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost,
+                                 stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void ModelRuntime::restore_position_prefix_from(const void* src, int32_t position,
+                                                bool src_on_device) {
+    state_->restore_position_prefix(
+        position, src, src_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void ModelRuntime::prefill_mtp_single_from_x_last(int32_t pos, int32_t next_token) {
+    if (!options_.mtp || last_rows_ <= 0) return;
+    Workspace& w = ws();
+    auto* stage  = static_cast<int32_t*>(input_staging_->data());
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    stage[0] = next_token;
+    stage[1] = pos;
+    stage[2] = rope_delta_;
+    CUDA_CHECK(cudaMemcpyAsync(w.tokens, stage, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(
+        cudaMemcpyAsync(w.positions, stage + 1, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    if (rope_delta_ != 0) {
+        CUDA_CHECK(cudaMemcpyAsync(w.rope_delta, stage + 2, sizeof(int32_t), cudaMemcpyHostToDevice,
+                                   stream_));
+    }
+    StepIo mio;
+    mio.T             = 1;
+    mio.tokens        = w.tokens;
+    mio.positions     = w.positions;
+    mio.pass          = Pass::Prefill;
+    mio.last_position = pos;
+    if (rope_delta_ != 0) mio.rope_delta_dev = w.rope_delta;
+    const float* x_last = w.X + std::size_t(last_rows_ - 1) * dims::kStreamHidden;
+    forward_->mtp_layer_prefill(x_last, mio, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 std::string ModelRuntime::summary() const {
@@ -718,8 +902,15 @@ std::string ModelRuntime::summary() const {
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
                                                       : "bf16")
-      << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
+      << (state_->kv_host_bytes() > 0 ? ("+host(" + std::to_string(state_->kv_host_bytes() / (1024 * 1024)) + "MiB)") : "")
+      << ", dense " << (options_.dense_bf16 ? "bf16" : (options_.dense_bf16_from <= dims::kLayers ? ("bf16>=" + std::to_string(options_.dense_bf16_from)) : "fp8"))
       << ", mtp " << (options_.mtp ? "on" : "off");
+    if (moe_routing_.entropy_enabled()) {
+        o << ", moe-topk " << moe_routing_.entropy_base_k << "->" << moe_routing_.entropy_boost_k
+          << "@H>=" << moe_routing_.entropy_threshold;
+    } else if (moe_routing_.effective_base_k() != dims::kTopK) {
+        o << ", moe-topk " << moe_routing_.effective_base_k();
+    }
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
     }

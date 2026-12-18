@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -226,17 +227,23 @@ void validate_constrained_decoding_extensions(const Json& body) {
 void validate_compatibility_hints(const Json& body) {
     // vLLM exposes repetition_penalty, but qwengine's Engine intentionally has no such sampler.
     // The neutral value is accepted so common client defaults remain harmless.
-    if (body.contains("repetition_penalty") && !body.at("repetition_penalty").is_null()) {
-        if (!body.at("repetition_penalty").is_number()) {
-            bad_request("repetition_penalty must be a number", "repetition_penalty");
+    auto check_repetition_penalty = [](const Json& obj) {
+        if (obj.contains("repetition_penalty") && !obj.at("repetition_penalty").is_null()) {
+            if (!obj.at("repetition_penalty").is_number()) {
+                bad_request("repetition_penalty must be a number", "repetition_penalty");
+            }
+            const double value = obj.at("repetition_penalty").get<double>();
+            if (!std::isfinite(value) || value != 1.0) {
+                bad_request(
+                    "a non-neutral repetition_penalty requires a sampler transform that qwengine does "
+                    "not provide; only repetition_penalty=1 is accepted",
+                    "repetition_penalty", "repetition_penalty_not_supported");
+            }
         }
-        const double value = body.at("repetition_penalty").get<double>();
-        if (!std::isfinite(value) || value != 1.0) {
-            bad_request(
-                "a non-neutral repetition_penalty requires a sampler transform that qwengine does "
-                "not provide; only repetition_penalty=1 is accepted",
-                "repetition_penalty", "repetition_penalty_not_supported");
-        }
+    };
+    check_repetition_penalty(body);
+    if (body.contains("extra_params") && body.at("extra_params").is_object()) {
+        check_repetition_penalty(body.at("extra_params"));
     }
 
     // vLLM/SGLang expose processor-specific kwargs. They cannot be honored by qwengine's fixed
@@ -829,19 +836,38 @@ void parse_stop(const Json& body, GenerationRequest& output) {
 }
 
 void parse_sampling(const Json& body, GenerationRequest& output) {
+    const Json* extra = nullptr;
+    if (body.contains("extra_params") && !body.at("extra_params").is_null()) {
+        if (!body.at("extra_params").is_object()) {
+            bad_request("extra_params must be an object", "extra_params");
+        }
+        extra = &body.at("extra_params");
+    }
+    auto num = [&](const char* key) -> std::optional<double> {
+        if (auto v = get_number(body, key)) { return v; }
+        if (extra != nullptr) { return get_number(*extra, key); }
+        return std::nullopt;
+    };
+    auto integer = [&](const char* key) -> std::optional<int> {
+        if (auto v = optional_int(body, key)) { return v; }
+        if (extra != nullptr) { return optional_int(*extra, key); }
+        return std::nullopt;
+    };
+
     SamplingParams& sampling   = output.sampling;
-    sampling.temperature       = get_number(body, "temperature");
-    sampling.top_p             = get_number(body, "top_p");
-    sampling.presence_penalty  = get_number(body, "presence_penalty");
-    sampling.frequency_penalty = get_number(body, "frequency_penalty");
+    sampling.temperature       = num("temperature");
+    sampling.top_p             = num("top_p");
+    sampling.presence_penalty  = num("presence_penalty");
+    sampling.frequency_penalty = num("frequency_penalty");
     sampling.seed              = get_seed(body);
+    if (!sampling.seed && extra != nullptr) { sampling.seed = get_seed(*extra); }
 
     // vLLM and SGLang expose top_k/min_p on their OpenAI-compatible endpoints; both map directly
     // to qwengine's native sampler and are useful for Qwen's published sampling presets.
-    sampling.top_k = optional_int(body, "top_k");
-    sampling.min_p = get_number(body, "min_p");
+    sampling.top_k = integer("top_k");
+    sampling.min_p = num("min_p");
 
-    if (const std::optional<int> tb = optional_int(body, "thinking_budget")) {
+    if (const std::optional<int> tb = integer("thinking_budget")) {
         if (*tb <= 0) {
             bad_request("thinking_budget must be positive", "thinking_budget");
         }
@@ -861,6 +887,7 @@ struct TemplateOptions {
     std::string kwargs_json;
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
+    std::optional<bool> disable_thinking_control;
 };
 
 TemplateOptions parse_template_options(const Json& body) {
@@ -868,8 +895,19 @@ TemplateOptions parse_template_options(const Json& body) {
     // chat_template_kwargs. vLLM/SGLang expose the kwargs form. They are normalized here so the
     // Engine sees one value and conflicting aliases fail before execution.
     TemplateOptions output;
-    output.enable_thinking   = get_optional_bool(body, "enable_thinking");
-    output.preserve_thinking = get_optional_bool(body, "preserve_thinking");
+    output.enable_thinking          = get_optional_bool(body, "enable_thinking");
+    output.preserve_thinking        = get_optional_bool(body, "preserve_thinking");
+    output.disable_thinking_control = get_optional_bool(body, "disable_thinking_control");
+    if (body.contains("extra_params") && body.at("extra_params").is_object()) {
+        const std::optional<bool> ep_disable =
+            get_optional_bool(body.at("extra_params"), "disable_thinking_control");
+        if (output.disable_thinking_control && ep_disable &&
+            *output.disable_thinking_control != *ep_disable) {
+            bad_request("conflicting disable_thinking_control values", "disable_thinking_control",
+                        "conflicting_template_option");
+        }
+        if (ep_disable) { output.disable_thinking_control = ep_disable; }
+    }
 
     if (!body.contains("chat_template_kwargs") || body.at("chat_template_kwargs").is_null()) {
         return output;
@@ -878,8 +916,7 @@ TemplateOptions parse_template_options(const Json& body) {
     if (!kwargs.is_object()) {
         bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
     }
-    output.kwargs_json = kwargs.dump();
-    auto merge         = [&](const char* key, std::optional<bool>& top_level) {
+    auto merge = [&](const char* key, std::optional<bool>& top_level) {
         const std::optional<bool> nested = get_optional_bool(kwargs, key);
         if (top_level && nested && *top_level != *nested) {
             bad_request(std::string("conflicting ") + key + " values", key,
@@ -889,6 +926,14 @@ TemplateOptions parse_template_options(const Json& body) {
     };
     merge("enable_thinking", output.enable_thinking);
     merge("preserve_thinking", output.preserve_thinking);
+    merge("disable_thinking_control", output.disable_thinking_control);
+    if (kwargs.contains("disable_thinking_control")) {
+        Json cleaned = kwargs;
+        cleaned.erase("disable_thinking_control");
+        output.kwargs_json = cleaned.dump();
+    } else {
+        output.kwargs_json = kwargs.dump();
+    }
     return output;
 }
 
@@ -922,6 +967,81 @@ void parse_stream_options(const Json& body, OpenAIChatRequest& output) {
 void parse_response_observations(const Json& body, OpenAIChatRequest& output) {
     output.timings_per_token = get_bool(body, "timings_per_token", false);
     output.return_progress   = get_bool(body, "return_progress", false);
+    std::optional<bool> ret_ids = get_optional_bool(body, "return_token_ids");
+    if (!ret_ids && body.contains("extra_params") && body.at("extra_params").is_object()) {
+        ret_ids = get_optional_bool(body.at("extra_params"), "return_token_ids");
+    }
+    output.return_token_ids = ret_ids.value_or(false);
+}
+
+void parse_qwengine_extensions(const Json& body, GenerationRequest& output) {
+    // Optional MoE routing overrides: "moe_topk": 8..16, "moe_entropy_topk": "8,12,1.6" or
+    // {"base": 8, "boost": 12, "threshold": 1.6}.
+    MoeRoutingConfig cfg;
+    bool has_moe = false;
+    if (const std::optional<int> tk = optional_int(body, "moe_topk")) {
+        if (*tk < 8 || *tk > 16) {
+            bad_request("moe_topk must be in [8, 16]", "moe_topk");
+        }
+        cfg.top_k = *tk;
+        has_moe   = true;
+    }
+    if (body.contains("moe_entropy_topk") && !body.at("moe_entropy_topk").is_null()) {
+        const Json& ent = body.at("moe_entropy_topk");
+        int base = 8, boost = 8;
+        double thresh = -1.0;
+        if (ent.is_string()) {
+            const std::string s = ent.get<std::string>();
+            float tf = -1.0f;
+            char extra = '\0';
+            if (std::sscanf(s.c_str(), "%d,%d,%f%c", &base, &boost, &tf, &extra) != 3) {
+                bad_request("moe_entropy_topk string must have format BASE,BOOST,THRESH",
+                            "moe_entropy_topk");
+            }
+            thresh = static_cast<double>(tf);
+        } else if (ent.is_object()) {
+            const auto b = optional_int(ent, "base");
+            const auto k = optional_int(ent, "boost");
+            const auto t = get_number(ent, "threshold");
+            if (!b || !k || !t) {
+                bad_request("moe_entropy_topk object requires base, boost, threshold",
+                            "moe_entropy_topk");
+            }
+            base = *b;
+            boost = *k;
+            thresh = *t;
+        } else {
+            bad_request("moe_entropy_topk must be a 'BASE,BOOST,THRESH' string or object",
+                        "moe_entropy_topk");
+        }
+        if (base < 1 || base > 16 || boost < base || boost > 16 || !std::isfinite(thresh) ||
+            thresh < 0.0) {
+            bad_request("invalid moe_entropy_topk values (expected 1<=base<=boost<=16, threshold>=0)",
+                        "moe_entropy_topk");
+        }
+        cfg.entropy_base_k    = base;
+        cfg.entropy_boost_k   = boost;
+        cfg.entropy_threshold = static_cast<float>(thresh);
+        has_moe               = true;
+    }
+    if (has_moe) { output.moe_routing = cfg; }
+
+    // Optional named state forking controls for TTC / GRPO prefix branching.
+    if (body.contains("parent_snapshot") && !body.at("parent_snapshot").is_null()) {
+        if (!body.at("parent_snapshot").is_string() ||
+            body.at("parent_snapshot").get<std::string>().empty()) {
+            bad_request("parent_snapshot must be a non-empty string", "parent_snapshot");
+        }
+        output.parent_snapshot = body.at("parent_snapshot").get<std::string>();
+    }
+    if (body.contains("snapshot_tag") && !body.at("snapshot_tag").is_null()) {
+        if (!body.at("snapshot_tag").is_string() ||
+            body.at("snapshot_tag").get<std::string>().empty()) {
+            bad_request("snapshot_tag must be a non-empty string", "snapshot_tag");
+        }
+        output.snapshot_tag = body.at("snapshot_tag").get<std::string>();
+    }
+    output.fork_from_prefix = get_bool(body, "fork_from_prefix", false);
 }
 
 void parse_output_limit(const Json& body, const RequestLimits& limits, OpenAIChatRequest& output) {
@@ -963,11 +1083,13 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_sampling(body, output.generation);
     parse_stream_options(body, output);
     parse_response_observations(body, output);
+    parse_qwengine_extensions(body, output.generation);
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;
+    output.generation.disable_thinking_control  = template_options.disable_thinking_control.value_or(false);
     output.generation.chat_template_kwargs_json = template_options.kwargs_json;
     return output;
 }

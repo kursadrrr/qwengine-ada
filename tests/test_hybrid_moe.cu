@@ -11,6 +11,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/moe/moe_cpu_avx512.h"
 #include "model/expert_offload.h"
+#include "model/workspace.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -90,8 +92,105 @@ void fill_layer_experts(std::uint8_t* base, int active_experts, std::uint32_t se
     }
 }
 
+void test_workspace_aliasing_invariants() {
+    auto addr = [](const void* p) -> std::uintptr_t {
+        return reinterpret_cast<std::uintptr_t>(p);
+    };
+    auto disjoint = [&](const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) {
+        if (!a || !b || a_bytes == 0 || b_bytes == 0) return true;
+        const std::uintptr_t a0 = addr(a), a1 = a0 + a_bytes;
+        const std::uintptr_t b0 = addr(b), b1 = b0 + b_bytes;
+        return a1 <= b0 || b1 <= a0;
+    };
+
+    // Synthetic 256-byte aligned non-null base (WorkspaceBuffer::view only computes pointer offsets).
+    void* dummy_base = reinterpret_cast<void*>(std::uintptr_t{0x100000000ull});
+
+    for (const auto& [max_tokens, max_blocks, label] :
+         std::vector<std::tuple<int32_t, int32_t, const char*>>{
+             {8, 64, "tiny_8"},
+             {4096, 32768, "ctx_128k"},
+             {4096, 262144, "ctx_1m"},
+         }) {
+        WorkspaceOptions o;
+        o.max_tokens   = max_tokens;
+        o.logit_rows   = 16;
+        o.max_blocks   = max_blocks;
+        o.moe_max_topk = 8;
+        const std::size_t total = WorkspaceBuffer::device_bytes(o);
+        const Workspace w       = WorkspaceBuffer::view(o, dummy_base, total);
+
+        const std::size_t T          = static_cast<std::size_t>(max_tokens);
+        const std::size_t sel_bytes  = T * dims::kIndexerTopBlocks * sizeof(int32_t);
+        const std::size_t cnt_bytes  = T * sizeof(int32_t);
+        const std::size_t attn_bytes = T * dims::kQsaAttnOut * sizeof(__nv_bfloat16);
+        const std::uintptr_t st0     = addr(w.stage_scratch);
+        const std::uintptr_t st1     = st0 + w.stage_scratch_bytes;
+
+        // 1. Stage 2: score_ws and attn_ws alias at the exact same base offset while staying
+        //    strictly disjoint from selected, counts, and attn.
+        if (w.score_ws && w.attn_ws) {
+            require(w.attn_ws == w.score_ws, "attn_ws must alias score_ws at identical base");
+        }
+        require(disjoint(w.selected, sel_bytes, w.score_ws, w.score_ws_bytes),
+                "selected overlaps score_ws");
+        require(disjoint(w.selected, sel_bytes, w.attn_ws, w.attn_ws_bytes),
+                "selected overlaps attn_ws");
+        require(disjoint(w.counts, cnt_bytes, w.score_ws, w.score_ws_bytes),
+                "counts overlaps score_ws");
+        require(disjoint(w.counts, cnt_bytes, w.attn_ws, w.attn_ws_bytes),
+                "counts overlaps attn_ws");
+        require(disjoint(w.attn, attn_bytes, w.attn_ws, w.attn_ws_bytes),
+                "attn overlaps attn_ws");
+        if (w.score_ws) {
+            require(addr(w.score_ws) >= st0 && addr(w.score_ws) + w.score_ws_bytes <= st1,
+                    "score_ws outside stage_scratch");
+        }
+        if (w.attn_ws) {
+            require(addr(w.attn_ws) >= st0 && addr(w.attn_ws) + w.attn_ws_bytes <= st1,
+                    "attn_ws outside stage_scratch");
+        }
+
+        // 2. Stage 3: moe_decode aliases moe_prefill at full kMaxTopK=16 (132,096 B) inside
+        //    stage_scratch (0 B permanent VRAM) while staying disjoint from router/shared/y_shared.
+        require(w.moe_decode.idx == w.moe_prefill.idx,
+                "moe_decode must alias moe_prefill inside Stage 3");
+        require(w.moe_decode.bytes == moe_decode_workspace_bytes(dims::kMaxTopK) &&
+                    w.moe_decode.max_top_k == dims::kMaxTopK,
+                "workspace moe_decode must support up to kMaxTopK=16");
+        require(addr(w.moe_decode.idx) >= st0 &&
+                    addr(w.moe_decode.idx) + w.moe_decode.bytes <= st1,
+                "moe_decode outside stage_scratch");
+        require(disjoint(w.router, T * dims::kRouterRows * sizeof(float), w.moe_decode.idx,
+                         w.moe_decode.bytes),
+                "router overlaps moe_decode");
+        require(disjoint(w.shared_h, T * dims::kSharedInter * sizeof(__nv_bfloat16),
+                         w.moe_decode.idx, w.moe_decode.bytes),
+                "shared_h overlaps moe_decode");
+        require(disjoint(w.y_shared, T * dims::kHidden * sizeof(float), w.moe_decode.idx,
+                         w.moe_decode.bytes),
+                "y_shared overlaps moe_decode");
+        require(addr(w.c_record) >= st1, "c_record must remain outside stage_scratch");
+
+        // 3. At 1M ctx (score_ws = 256 MiB >> attn_ws = 4.16 MiB), attn_ws adds literally 0 B.
+        if (max_blocks == 262144) {
+            require(w.score_ws_bytes == 268435456ull && w.score_ws_bytes >= w.attn_ws_bytes,
+                    "1M ctx score_ws (256 MiB) must dominate attn_ws (0 B extra VRAM)");
+            const std::size_t qsa_end =
+                (addr(w.score_ws) - st0) + ((w.score_ws_bytes + 255ull) & ~std::size_t{255ull});
+            require(w.stage_scratch_bytes == qsa_end,
+                    "1M ctx Stage 2 must add 0 B beyond score_ws");
+        }
+        std::cout << "  workspace_aliasing [" << label << "] total=" << total
+                  << " B, stage_scratch=" << w.stage_scratch_bytes
+                  << " B, score_ws=" << w.score_ws_bytes << " B, attn_ws=" << w.attn_ws_bytes
+                  << " B ok\n";
+    }
+}
+
 void run_tests() {
     std::cout << "[test_hybrid_moe]\n";
+    test_workspace_aliasing_invariants();
     std::cout << "  host AVX-512 BF16=" << (cpu_moe_has_avx512_bf16() ? "yes" : "no")
               << " default_cpu_threads=" << cpu_moe_default_threads() << "\n";
 

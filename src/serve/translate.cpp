@@ -134,6 +134,9 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     };
     auto thinking = merge_boolean("enable_thinking", request.enable_thinking);
     auto preserve = merge_boolean("preserve_thinking", request.preserve_thinking);
+    auto disable_tc = merge_boolean(
+        "disable_thinking_control",
+        request.disable_thinking_control ? std::optional<bool>(true) : std::nullopt);
     auto effort   = request.reasoning_effort;
     if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
         if (!kwargs["reasoning_effort"].is_string())
@@ -153,6 +156,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     ResolvedPromptSemantics result{
         .enable_thinking           = thinking ? thinking : server.enable_thinking,
         .preserve_thinking         = preserve ? preserve : server.preserve_thinking,
+        .disable_thinking_control  = disable_tc.value_or(request.disable_thinking_control),
         .chat_template_kwargs_json = kwargs.dump(),
     };
     if (effort) {
@@ -249,7 +253,14 @@ qwengine::RequestOptions to_request_options(const GenerationRequest& request,
     qwengine::RequestOptions options;
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = true;
-    if (semantics.enable_thinking != false) {
+    options.execution.moe_routing             = request.moe_routing;
+    options.execution.parent_snapshot         = request.parent_snapshot;
+    options.execution.snapshot_tag            = request.snapshot_tag;
+    options.execution.fork_from_prefix                   = request.fork_from_prefix;
+    const bool disable_thinking_control =
+        request.disable_thinking_control || semantics.disable_thinking_control;
+    options.execution.thinking.disable_thinking_control = disable_thinking_control;
+    if (semantics.enable_thinking != false && !disable_thinking_control) {
         std::optional<std::uint32_t> budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
         constexpr std::uint32_t kControlHeadroom = 64U;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -51,10 +52,10 @@ std::optional<std::uint64_t> optional_seed(const Json& object) {
 
 std::optional<qwengine::ReasoningEffort> normalize_qwen4_effort(std::string_view raw) {
     const std::string lower = to_lower_ascii(raw);
-    if (lower == "off" || lower == "none" || lower == "minimal") {
+    if (lower == "off" || lower == "none") {
         return qwengine::ReasoningEffort::None;
     }
-    if (lower == "low") { return qwengine::ReasoningEffort::Low; }
+    if (lower == "minimal" || lower == "low") { return qwengine::ReasoningEffort::Low; }
     if (lower == "medium" || lower == "high") { return qwengine::ReasoningEffort::High; }
     if (lower == "xhigh" || lower == "max" || lower == "ultra") {
         return qwengine::ReasoningEffort::XHigh;
@@ -576,9 +577,30 @@ void parse_responses_input(const Json& body, GenerationRequest& output) {
 }
 
 void parse_responses_sampling(const Json& body, GenerationRequest& output) {
-    const Json* extra = (body.contains("extra_params") && body.at("extra_params").is_object())
-                            ? &body.at("extra_params")
-                            : nullptr;
+    const Json* extra = nullptr;
+    if (body.contains("extra_params") && !body.at("extra_params").is_null()) {
+        if (!body.at("extra_params").is_object()) {
+            bad_request("extra_params must be an object", "extra_params");
+        }
+        extra = &body.at("extra_params");
+    }
+    auto check_repetition_penalty = [](const Json& obj) {
+        if (obj.contains("repetition_penalty") && !obj.at("repetition_penalty").is_null()) {
+            if (!obj.at("repetition_penalty").is_number()) {
+                bad_request("repetition_penalty must be a number", "repetition_penalty");
+            }
+            const double value = obj.at("repetition_penalty").get<double>();
+            if (!std::isfinite(value) || value != 1.0) {
+                bad_request(
+                    "a non-neutral repetition_penalty requires a sampler transform that qwengine does "
+                    "not provide; only repetition_penalty=1 is accepted",
+                    "repetition_penalty", "repetition_penalty_not_supported");
+            }
+        }
+    };
+    check_repetition_penalty(body);
+    if (extra != nullptr) { check_repetition_penalty(*extra); }
+
     auto num = [&](const char* key) -> std::optional<double> {
         if (auto v = optional_number(body, key)) { return v; }
         if (extra != nullptr) { return optional_number(*extra, key); }
@@ -643,6 +665,13 @@ void parse_responses_reasoning_and_template(const Json& body, GenerationRequest&
 
     std::optional<bool> enable_thinking   = optional_tri_bool(body, "enable_thinking");
     std::optional<bool> preserve_thinking = optional_tri_bool(body, "preserve_thinking");
+    std::optional<bool> disable_thinking_control =
+        optional_tri_bool(body, "disable_thinking_control");
+    if (!disable_thinking_control && body.contains("extra_params") &&
+        body.at("extra_params").is_object()) {
+        disable_thinking_control =
+            optional_tri_bool(body.at("extra_params"), "disable_thinking_control");
+    }
 
     Json clean_kwargs = Json::object();
     if (body.contains("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()) {
@@ -659,10 +688,15 @@ void parse_responses_reasoning_and_template(const Json& body, GenerationRequest&
             clean_kwargs.at("preserve_thinking").is_boolean()) {
             preserve_thinking = clean_kwargs.at("preserve_thinking").get<bool>();
         }
+        if (!disable_thinking_control && clean_kwargs.contains("disable_thinking_control") &&
+            clean_kwargs.at("disable_thinking_control").is_boolean()) {
+            disable_thinking_control = clean_kwargs.at("disable_thinking_control").get<bool>();
+        }
         if (!budget_opt) { budget_opt = optional_int(clean_kwargs, "thinking_budget"); }
         clean_kwargs.erase("reasoning_effort");
         clean_kwargs.erase("enable_thinking");
         clean_kwargs.erase("preserve_thinking");
+        clean_kwargs.erase("disable_thinking_control");
         clean_kwargs.erase("thinking_budget");
     }
 
@@ -680,7 +714,79 @@ void parse_responses_reasoning_and_template(const Json& body, GenerationRequest&
         output.enable_thinking = *enable_thinking;
     }
     if (preserve_thinking) { output.preserve_thinking = *preserve_thinking; }
+    output.disable_thinking_control = disable_thinking_control.value_or(false);
     if (!clean_kwargs.empty()) { output.chat_template_kwargs_json = clean_kwargs.dump(); }
+}
+
+void parse_qwengine_extensions(const Json& body, GenerationRequest& output) {
+    // Optional MoE routing overrides: "moe_topk": 8..16, "moe_entropy_topk": "8,12,1.6" or
+    // {"base": 8, "boost": 12, "threshold": 1.6}.
+    MoeRoutingConfig cfg;
+    bool has_moe = false;
+    if (const std::optional<int> tk = optional_int(body, "moe_topk")) {
+        if (*tk < 8 || *tk > 16) {
+            bad_request("moe_topk must be in [8, 16]", "moe_topk");
+        }
+        cfg.top_k = *tk;
+        has_moe   = true;
+    }
+    if (body.contains("moe_entropy_topk") && !body.at("moe_entropy_topk").is_null()) {
+        const Json& ent = body.at("moe_entropy_topk");
+        int base = 8, boost = 8;
+        double thresh = -1.0;
+        if (ent.is_string()) {
+            const std::string s = ent.get<std::string>();
+            float tf            = -1.0F;
+            char extra          = '\0';
+            if (std::sscanf(s.c_str(), "%d,%d,%f%c", &base, &boost, &tf, &extra) != 3) {
+                bad_request("moe_entropy_topk string must have format BASE,BOOST,THRESH",
+                            "moe_entropy_topk");
+            }
+            thresh = static_cast<double>(tf);
+        } else if (ent.is_object()) {
+            const auto b = optional_int(ent, "base");
+            const auto k = optional_int(ent, "boost");
+            const auto t = optional_number(ent, "threshold");
+            if (!b || !k || !t) {
+                bad_request("moe_entropy_topk object requires base, boost, threshold",
+                            "moe_entropy_topk");
+            }
+            base   = *b;
+            boost  = *k;
+            thresh = *t;
+        } else {
+            bad_request("moe_entropy_topk must be a 'BASE,BOOST,THRESH' string or object",
+                        "moe_entropy_topk");
+        }
+        if (base < 1 || base > 16 || boost < base || boost > 16 || !std::isfinite(thresh) ||
+            thresh < 0.0) {
+            bad_request(
+                "invalid moe_entropy_topk values (expected 1<=base<=boost<=16, threshold>=0)",
+                "moe_entropy_topk");
+        }
+        cfg.entropy_base_k    = base;
+        cfg.entropy_boost_k   = boost;
+        cfg.entropy_threshold = static_cast<float>(thresh);
+        has_moe               = true;
+    }
+    if (has_moe) { output.moe_routing = cfg; }
+
+    // Optional named state forking controls for TTC / GRPO prefix branching.
+    if (body.contains("parent_snapshot") && !body.at("parent_snapshot").is_null()) {
+        if (!body.at("parent_snapshot").is_string() ||
+            body.at("parent_snapshot").get<std::string>().empty()) {
+            bad_request("parent_snapshot must be a non-empty string", "parent_snapshot");
+        }
+        output.parent_snapshot = body.at("parent_snapshot").get<std::string>();
+    }
+    if (body.contains("snapshot_tag") && !body.at("snapshot_tag").is_null()) {
+        if (!body.at("snapshot_tag").is_string() ||
+            body.at("snapshot_tag").get<std::string>().empty()) {
+            bad_request("snapshot_tag must be a non-empty string", "snapshot_tag");
+        }
+        output.snapshot_tag = body.at("snapshot_tag").get<std::string>();
+    }
+    output.fork_from_prefix = optional_bool(body, "fork_from_prefix", false);
 }
 
 } // namespace
@@ -703,6 +809,7 @@ OpenAIResponsesRequest parse_responses_request(const RequestJson& body,
     parse_responses_sampling(body, output.generation);
     parse_responses_stop(body, output.generation);
     parse_responses_reasoning_and_template(body, output.generation);
+    parse_qwengine_extensions(body, output.generation);
 
     std::optional<int> limit = optional_int(body, "max_output_tokens");
     if (!limit) { limit = optional_int(body, "max_completion_tokens"); }

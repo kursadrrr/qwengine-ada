@@ -150,6 +150,8 @@ const std::array kEntries{
     Bf16Entry{8192, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
     Bf16Entry{2048, 2048, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{248320, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{32768, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{49152, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
     // T=1 uses R=1 (257/640 CTAs); T>=2 uses R=2 (129/320 CTAs: 1 wave on 170 SMs, 2x activation
     // reuse, identical KS=8 FP32 reduction).
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
@@ -281,10 +283,18 @@ bool linear_bf16_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilo
 std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,
                                         std::int32_t max_tokens) {
     if (max_tokens <= 0) throw std::invalid_argument("linear_bf16_workspace_bytes: max_tokens <= 0");
-    const auto& e = require_entry(n, k, epilogue);
+    const auto* e = find_entry(n, k, epilogue);
+    if (e == nullptr) {
+        if (epilogue != LinearEpilogue::StoreBf16 && epilogue != LinearEpilogue::StoreF32) {
+            (void)require_entry(n, k, epilogue);
+        }
+        const bool gemv_eligible =
+            max_tokens <= kLinearBf16GemvMaxTokens && (n % 8) == 0 && (k % 8) == 0;
+        return gemv_eligible ? 0 : kCublasWorkspaceBytes;
+    }
     if (max_tokens <= kLinearBf16GemvMaxTokens) return 0;
     std::size_t bytes = kCublasWorkspaceBytes;
-    if (e.finish != nullptr) {
+    if (e->finish != nullptr) {
         bytes += align256(static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(n) *
                           sizeof(float));
     }
@@ -294,7 +304,6 @@ std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEp
 void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
                  std::size_t workspace_bytes, cudaStream_t stream) {
-    const auto& e = require_entry(weight.n, weight.k, epilogue.kind);
     if (tokens <= 0) throw std::invalid_argument("linear_bf16: tokens must be positive");
     if (x == nullptr || weight.data == nullptr) {
         throw std::invalid_argument("linear_bf16: null input or weight");
@@ -303,8 +312,33 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         throw std::invalid_argument("linear_bf16: misaligned input or weight");
     }
     detail::require_epilogue_pointers(epilogue);
+
+    const auto* e = find_entry(weight.n, weight.k, epilogue.kind);
+    if (e == nullptr) {
+        if (epilogue.kind != LinearEpilogue::StoreBf16 && epilogue.kind != LinearEpilogue::StoreF32) {
+            (void)require_entry(weight.n, weight.k, epilogue.kind);
+        }
+        if (tokens <= kLinearBf16GemvMaxTokens && (weight.n % 8) == 0 && (weight.k % 8) == 0) {
+            if (epilogue.kind == LinearEpilogue::StoreF32) {
+                launch_gemv<2, 4, 1, F>(x, tokens, weight, epilogue, stream);
+            } else {
+                launch_gemv<2, 4, 1, S>(x, tokens, weight, epilogue, stream);
+            }
+            return;
+        }
+        if (cublas == nullptr) throw std::invalid_argument("linear_bf16: fallback needs a cuBLASLt context");
+        const std::size_t need = linear_bf16_workspace_bytes(weight.n, weight.k, epilogue.kind, tokens);
+        if (workspace == nullptr || workspace_bytes < need || !aligned(workspace, 256)) {
+            throw std::invalid_argument("linear_bf16: workspace missing, too small or misaligned");
+        }
+        const cudaDataType_t type =
+            epilogue.kind == LinearEpilogue::StoreF32 ? CUDA_R_32F : CUDA_R_16BF;
+        cublas_gemm(*cublas->impl(), x, tokens, weight, epilogue.out, type, workspace, stream);
+        return;
+    }
+
     if (tokens <= kLinearBf16GemvMaxTokens) {
-        e.gemv(x, tokens, weight, epilogue, stream);
+        e->gemv(x, tokens, weight, epilogue, stream);
         return;
     }
     if (cublas == nullptr) throw std::invalid_argument("linear_bf16: T > 16 needs a cuBLASLt context");
@@ -313,7 +347,7 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         throw std::invalid_argument("linear_bf16: workspace missing, too small or misaligned");
     }
     auto* scratch = static_cast<std::uint8_t*>(workspace);
-    if (e.finish == nullptr) {
+    if (e->finish == nullptr) {
         const cudaDataType_t type =
             epilogue.kind == LinearEpilogue::StoreF32 ? CUDA_R_32F : CUDA_R_16BF;
         cublas_gemm(*cublas->impl(), x, tokens, weight, epilogue.out, type, scratch, stream);
@@ -321,7 +355,7 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     }
     auto* acc = reinterpret_cast<float*>(scratch + kCublasWorkspaceBytes);
     cublas_gemm(*cublas->impl(), x, tokens, weight, acc, CUDA_R_32F, scratch, stream);
-    e.finish(acc, tokens, weight.n, epilogue, stream);
+    e->finish(acc, tokens, weight.n, epilogue, stream);
 }
 
 void linear_bf16_general(const __nv_bfloat16* x, std::int32_t tokens, const __nv_bfloat16* weight,

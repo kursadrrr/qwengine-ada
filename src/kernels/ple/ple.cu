@@ -85,13 +85,18 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel
     const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
     const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
 
-    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
-                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
-    const std::int64_t mixed  = (head < 8)
-                                    ? mixed2
-                                    : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
+    const std::uint64_t mixed2 =
+        (static_cast<std::uint64_t>(static_cast<std::int64_t>(x0)) *
+         static_cast<std::uint64_t>(table.multipliers[0])) ^
+        (static_cast<std::uint64_t>(static_cast<std::int64_t>(h1)) *
+         static_cast<std::uint64_t>(table.multipliers[1]));
+    const std::uint64_t mixed =
+        (head < 8) ? mixed2
+                   : (mixed2 ^ (static_cast<std::uint64_t>(static_cast<std::int64_t>(h2)) *
+                                static_cast<std::uint64_t>(table.multipliers[2])));
     const std::uint64_t row =
-        static_cast<std::uint64_t>(mixed % table.head_sizes[head] + table.head_offsets[head]);
+        (mixed % static_cast<std::uint64_t>(table.head_sizes[head])) +
+        static_cast<std::uint64_t>(table.head_offsets[head]);
 
     const std::uint8_t* src =
         table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;

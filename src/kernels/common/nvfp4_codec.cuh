@@ -15,18 +15,10 @@
 namespace qwengine::kernels {
 
 // Decode one packed byte (lo nibble = even elem, hi nibble = odd elem) from E2M1x2 to packed BF16x2.
+// Note: Blackwell PTX ISA provides native `cvt.rn.f16x2.e2m1x2` (FP16x2) and `cvt.rn.satfinite.e2m1x2.f32`,
+// not `bf16x2.e2m1x2`; the branchless 2-PRMT register LUT below is bit-exact across all 16 E2M1 codes on
+// sm_80, sm_89, and sm_120a with zero memory/smem traffic.
 __device__ __forceinline__ std::uint32_t nvfp4_e2m1x2_to_bf16x2(std::uint32_t byte_val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    std::uint32_t r;
-    asm("{\n"
-        ".reg .b8 b0;\n"
-        "cvt.u8.u32 b0, %1;\n"
-        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
-        "}"
-        : "=r"(r)
-        : "r"(byte_val));
-    return r;
-#else
     // Positive E2M1 magnitudes (0..7) in BF16:
     //   0: 0x0000 (0.0)  1: 0x3F00 (0.5)  2: 0x3F80 (1.0)  3: 0x3FC0 (1.5)
     //   4: 0x4000 (2.0)  5: 0x4040 (3.0)  6: 0x4080 (4.0)  7: 0x40C0 (6.0)
@@ -37,33 +29,31 @@ __device__ __forceinline__ std::uint32_t nvfp4_e2m1x2_to_bf16x2(std::uint32_t by
     const std::uint32_t lo = __byte_perm(0xC0800000u, 0xC0804000u, m0 | (m1 << 8));
     const std::uint32_t sg = ((byte_val & 0x08u) << 12) | ((byte_val & 0x80u) << 24);
     return hi | lo | sg;
-#endif
 }
 
 // Decode 4 packed bytes (8 E2M1 values) into 4 packed BF16x2 words.
 __device__ __forceinline__ void nvfp4_e2m1x8_to_bf16x2x4(std::uint32_t w, std::uint32_t (&b)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
-        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
-        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
-        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
-        "}"
-        : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
-        : "r"(w));
-#else
     b[0] = nvfp4_e2m1x2_to_bf16x2(w & 0xffu);
     b[1] = nvfp4_e2m1x2_to_bf16x2((w >> 8) & 0xffu);
     b[2] = nvfp4_e2m1x2_to_bf16x2((w >> 16) & 0xffu);
     b[3] = nvfp4_e2m1x2_to_bf16x2((w >> 24) & 0xffu);
-#endif
 }
 
 // Decode one packed byte (E2M1x2) into FP16x2 (__half2).
-// Every E2M1 value has zero low byte in FP16, so Ada needs only a SINGLE PRMT instruction!
+// - On Blackwell (sm_100+ / sm_120a): emits native hardware `cvt.rn.f16x2.e2m1x2`.
+// - On Ada/Ampere: single-PRMT branchless register LUT (bit-exact across all 16 E2M1 codes).
 __device__ __forceinline__ __half2 nvfp4_e2m1x2_to_half2(std::uint8_t byte_val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    std::uint32_t u;
+    asm("{\n"
+        ".reg .b8 b0;\n"
+        "cvt.u8.u32 b0, %1;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "}"
+        : "=r"(u)
+        : "r"(static_cast<std::uint32_t>(byte_val)));
+    return *reinterpret_cast<const __half2*>(&u);
+#else
     // Positive E2M1 magnitudes (0..7) in FP16:
     //   0: 0x0000 (0.0)  1: 0x3800 (0.5)  2: 0x3C00 (1.0)  3: 0x3E00 (1.5)
     //   4: 0x4000 (2.0)  5: 0x4200 (3.0)  6: 0x4400 (4.0)  7: 0x4600 (6.0)
@@ -74,6 +64,7 @@ __device__ __forceinline__ __half2 nvfp4_e2m1x2_to_half2(std::uint8_t byte_val) 
     const std::uint32_t sg = ((bv & 0x08u) << 12) | ((bv & 0x80u) << 24);
     const std::uint32_t u  = hi | sg;
     return *reinterpret_cast<const __half2*>(&u);
+#endif
 }
 
 // Round-to-nearest-even saturated scalar FP32 -> E2M1 nibble (exact match to Blackwell cvt.rn.satfinite).

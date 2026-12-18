@@ -19,7 +19,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --model-id ID             public model id (default qwen4-35b-a3b)\n"
            "  --max-pending N           queued requests besides the active one (default 8)\n"
            "  --pending-timeout-ms N    queue wait limit (default 30000)\n"
-           "  --max-request-mib N       request body limit (default 64)\n"
+           "  --max-request-mib N       request body limit (default " +
+           std::to_string(kDefaultMaxRequestBytes >> 20) +
+           ")\n"
            "  --default-max-tokens N    output limit when the client omits one (default " +
            std::to_string(kDefaultMaxTokens) +
            ")\n"

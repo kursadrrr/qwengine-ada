@@ -51,6 +51,14 @@ bool aligned(const void* p, std::uintptr_t a) {
     return (reinterpret_cast<std::uintptr_t>(p) & (a - 1)) == 0;
 }
 
+constexpr bool target_supports_fp8_a8() noexcept {
+#if defined(QWENGINE_TARGET_SM_80) && QWENGINE_TARGET_SM_80
+    return false;
+#else
+    return true;
+#endif
+}
+
 } // namespace
 
 const char* linear_epilogue_name(LinearEpilogue epilogue) {
@@ -72,16 +80,22 @@ bool linear_fp8_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilog
 
 std::int32_t linear_fp8_a8_min_tokens(std::int32_t n, std::int32_t k) {
     const auto& shape = require_shape(n, k);
-    return shape.a8 == nullptr ? std::numeric_limits<std::int32_t>::max() : shape.a8_min_tokens;
+    return (!target_supports_fp8_a8() || shape.a8 == nullptr)
+               ? std::numeric_limits<std::int32_t>::max()
+               : shape.a8_min_tokens;
 }
 
-bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) { return require_shape(n, k).a8 != nullptr; }
+bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) {
+    return target_supports_fp8_a8() && require_shape(n, k).a8 != nullptr;
+}
 
 std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int32_t max_tokens) {
     if (max_tokens <= 0) throw std::invalid_argument("linear_fp8_workspace_bytes: max_tokens <= 0");
     const auto& shape = require_shape(n, k);
     // Covers a forced A8 call at any T as well as the automatic choice.
-    return shape.a8 == nullptr ? 0 : detail::fp8_a8_workspace_bytes(max_tokens, k);
+    return (!target_supports_fp8_a8() || shape.a8 == nullptr)
+               ? 0
+               : detail::fp8_a8_workspace_bytes(max_tokens, k);
 }
 
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,
@@ -107,10 +121,14 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
 
     bool use_a8 = false;
     switch (path) {
-    case Fp8LinearPath::Auto: use_a8 = shape.a8 != nullptr && tokens >= shape.a8_min_tokens; break;
+    case Fp8LinearPath::Auto:
+        use_a8 = target_supports_fp8_a8() && shape.a8 != nullptr && tokens >= shape.a8_min_tokens;
+        break;
     case Fp8LinearPath::A16: use_a8 = false; break;
     case Fp8LinearPath::A8:
-        if (shape.a8 == nullptr) throw std::invalid_argument("linear_fp8: shape has no A8 path");
+        if (!target_supports_fp8_a8() || shape.a8 == nullptr) {
+            throw std::invalid_argument("linear_fp8: A8 path unavailable for shape/architecture");
+        }
         use_a8 = true;
         break;
     }

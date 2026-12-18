@@ -3,6 +3,7 @@
 // Persistent per-sequence device state: GDN recurrent/conv state and verify records, the QSA
 // paged KV caches and indexer state (12 main layers + the MTP layer), and the PLE conv state.
 #include "core/arena.h"
+#include "core/host_memory.h"
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/qsa/qsa.h"
@@ -29,6 +30,8 @@ struct StateOptions {
   int32_t loop_passes = 1;       // recurrent core passes (1 = no looping)
   int32_t loop_core_start = 12;  // inclusive
   int32_t loop_core_end = 28;    // exclusive
+  bool kv_on_host = false;       // QWENGINE_KV_HOST=1 / --kv-host: 2 MiB hugepage mapped host QSA KV
+  int32_t kv_vram_tokens = 0;    // when kv_on_host && >0: keep 0..N-1 in fast VRAM, spill >=N to host hugepages
 };
 
 struct QsaLayerState {
@@ -66,6 +69,7 @@ class ModelState {
   [[nodiscard]] int32_t capacity() const noexcept { return capacity_; }
   [[nodiscard]] int32_t max_blocks() const noexcept { return capacity_ / 4; }
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] std::size_t kv_host_bytes() const noexcept { return kv_host_bytes_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
 
   // GDN: one state pool + verify record buffer per recurrent loop pass (source == destination).
@@ -103,6 +107,19 @@ class ModelState {
   };
   [[nodiscard]] std::vector<Region> snapshot_regions() const;
 
+  // Non-position state copy/restore (GDN + PLE + indexer rings + DFlash2 ring, ~62-65 MiB).
+  // Supports both DeviceToDevice (~0.08 ms on A100) and DeviceToHost/HostToDevice (pinned RAM).
+  [[nodiscard]] std::size_t non_pos_snapshot_bytes() const;
+  void copy_non_pos_state(void* dst, cudaMemcpyKind kind, cudaStream_t stream) const;
+  void restore_non_pos_state(const void* src, cudaMemcpyKind kind, cudaStream_t stream);
+
+  // Position-addressed KV/indexer prefix copy/restore for positions [0, position) rounded to 64-tok pages.
+  [[nodiscard]] std::size_t position_prefix_bytes(int32_t position) const;
+  void copy_position_prefix(int32_t position, void* dst, cudaMemcpyKind kind,
+                            cudaStream_t stream) const;
+  void restore_position_prefix(int32_t position, const void* src, cudaMemcpyKind kind,
+                               cudaStream_t stream);
+
  private:
   StateOptions options_;
   int32_t capacity_ = 0;
@@ -112,8 +129,10 @@ class ModelState {
   int32_t core_qsa_count_ = 0;
   int32_t num_qsa_caches_ = kQsaCaches;
   DeviceBuffer buffer_;  // when the state owns its memory
+  HostRegion kv_host_region_;        // 2 MiB hugepage CUDA-mapped QSA KV (512x fewer PCIe TLB misses!)
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;
+  std::size_t kv_host_bytes_ = 0;
   std::vector<kernels::GdnStatePool> gdn_pools_;
   std::vector<kernels::GdnRecords> gdn_records_;
   kernels::GdnStepControl* gdn_control_ = nullptr;

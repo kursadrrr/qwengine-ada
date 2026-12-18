@@ -7,6 +7,7 @@
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/ple/ple.h"
+#include "kernels/common/math.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -386,6 +387,84 @@ void test_gr_norm_down_equivalence() {
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
 }
 
+__global__ void eval_e4m3x2_alu_kernel(std::uint32_t* out_f16, std::uint32_t* out_bf16) {
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < 65536u) {
+        out_f16[idx]  = e4m3x2_to_f16x2_bits_alu(idx);
+        out_bf16[idx] = e4m3x2_to_bf16x2_bits_alu(idx);
+    }
+}
+
+std::uint16_t e4m3_to_f16_bits_ref(std::uint8_t b) {
+    const std::uint16_t s   = static_cast<std::uint16_t>((b >> 7) & 1u) << 15;
+    const std::uint16_t exp = static_cast<std::uint16_t>((b >> 3) & 0xfu);
+    const std::uint16_t man = static_cast<std::uint16_t>(b & 0x7u);
+    if (exp == 0xfu && man == 0x7u) return static_cast<std::uint16_t>(s | 0x7e00u);
+    if (exp == 0u && man == 0u) return s;
+    if (exp == 0u) {
+        int msb = 0;
+        if (man >= 4u) msb = 2;
+        else if (man >= 2u) msb = 1;
+        const std::uint16_t norm_exp = static_cast<std::uint16_t>(msb + 6);
+        const std::uint16_t norm_man = static_cast<std::uint16_t>(((man << (3 - msb)) & 0x7u) << 7);
+        return static_cast<std::uint16_t>(s | (norm_exp << 10) | norm_man);
+    }
+    return static_cast<std::uint16_t>(s | ((exp + 8u) << 10) | (man << 7));
+}
+
+std::uint16_t e4m3_to_bf16_bits_ref(std::uint8_t b) {
+    const std::uint16_t s   = static_cast<std::uint16_t>((b >> 7) & 1u) << 15;
+    const std::uint16_t exp = static_cast<std::uint16_t>((b >> 3) & 0xfu);
+    const std::uint16_t man = static_cast<std::uint16_t>(b & 0x7u);
+    if (exp == 0xfu && man == 0x7u) return static_cast<std::uint16_t>(s | 0x7fc0u);
+    if (exp == 0u && man == 0u) return s;
+    if (exp == 0u) {
+        int msb = 0;
+        if (man >= 4u) msb = 2;
+        else if (man >= 2u) msb = 1;
+        const std::uint16_t norm_exp = static_cast<std::uint16_t>(msb + 118);
+        const std::uint16_t norm_man = static_cast<std::uint16_t>(((man << (3 - msb)) & 0x7u) << 4);
+        return static_cast<std::uint16_t>(s | (norm_exp << 7) | norm_man);
+    }
+    return static_cast<std::uint16_t>(s | ((exp + 120u) << 7) | (man << 4));
+}
+
+void test_e4m3x2_alu_exhaustive() {
+    constexpr std::size_t kPairs = 65536;
+    DeviceBuffer d_f16(kPairs * sizeof(std::uint32_t));
+    DeviceBuffer d_bf16(kPairs * sizeof(std::uint32_t));
+    eval_e4m3x2_alu_kernel<<<kPairs / 256, 256>>>(static_cast<std::uint32_t*>(d_f16.p),
+                                                  static_cast<std::uint32_t*>(d_bf16.p));
+    CUDA_CHECK(cudaGetLastError());
+
+    std::vector<std::uint32_t> h_f16(kPairs), h_bf16(kPairs);
+    CUDA_CHECK(cudaMemcpy(h_f16.data(), d_f16.p, d_f16.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_bf16.data(), d_bf16.p, d_bf16.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::size_t f16_mismatches = 0, bf16_mismatches = 0;
+    for (std::uint32_t i = 0; i < kPairs; ++i) {
+        const auto b0 = static_cast<std::uint8_t>(i & 0xffu);
+        const auto b1 = static_cast<std::uint8_t>((i >> 8) & 0xffu);
+        const std::uint32_t ref_f16 =
+            static_cast<std::uint32_t>(e4m3_to_f16_bits_ref(b0)) |
+            (static_cast<std::uint32_t>(e4m3_to_f16_bits_ref(b1)) << 16);
+        const std::uint32_t ref_bf16 =
+            static_cast<std::uint32_t>(e4m3_to_bf16_bits_ref(b0)) |
+            (static_cast<std::uint32_t>(e4m3_to_bf16_bits_ref(b1)) << 16);
+        if (h_f16[i] != ref_f16) ++f16_mismatches;
+        if (h_bf16[i] != ref_bf16) ++bf16_mismatches;
+    }
+    std::cout << "  e4m3x2 alu exhaustive (65536 pairs): f16_mismatches=" << f16_mismatches
+              << " bf16_mismatches=" << bf16_mismatches << "\n";
+    require(f16_mismatches == 0 && bf16_mismatches == 0,
+            "e4m3x2 ALU bit conversion mismatch against IEEE/CUDA E4M3 reference");
+
+    // Unregistered unaligned StoreF32/StoreBf16 fallback uses cuBLASLt even for T <= 16.
+    require(linear_bf16_workspace_bytes(1020, 2048, LinearEpilogue::StoreF32, 1) > 0,
+            "unregistered unaligned linear_bf16 must request cuBLASLt workspace");
+}
+
 }  // namespace
 
 int main() {
@@ -395,6 +474,7 @@ int main() {
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
+    test_e4m3x2_alu_exhaustive();
     std::cout << "PASS\n";
     return 0;
 }

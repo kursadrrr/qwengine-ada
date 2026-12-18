@@ -113,9 +113,13 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
 }
 
 __device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     __nv_fp8x2_e4m3 value;
     value.__x = storage;
     return static_cast<float2>(value);
+#else
+    return e4m3x2_to_float2_alu(storage);
+#endif
 }
 
 template <int Values, int Rows, int AccumulatorChains>

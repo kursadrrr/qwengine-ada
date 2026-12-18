@@ -41,25 +41,35 @@ std::string responses_identifier(std::string_view prefix) {
 using Json = nlohmann::json;
 
 std::string make_models_list(const std::string& model_id, std::int64_t created,
-                             std::uint32_t max_model_len) {
-    // vLLM/llama.cpp-compatible discovery metadata for the configured per-request context limit.
-    const Json payload = {{"object", "list"},
-                          {"data", Json::array({Json{{"id", model_id},
-                                                     {"object", "model"},
-                                                     {"created", created},
-                                                     {"owned_by", "qwengine"},
-                                                     {"max_model_len", max_model_len}}})}};
+                             std::uint32_t max_model_len,
+                             std::uint32_t config_max_position_embeddings) {
+    // vLLM/llama.cpp-compatible discovery metadata for the configured per-request context limit
+    // and the checkpoint's architectural max_position_embeddings (ModelConfig::max_positions).
+    Json model_obj = {{"id", model_id},
+                      {"object", "model"},
+                      {"created", created},
+                      {"owned_by", "qwengine"},
+                      {"max_model_len", max_model_len}};
+    if (config_max_position_embeddings > 0) {
+        model_obj["config_max_position_embeddings"] = config_max_position_embeddings;
+    }
+    const Json payload = {{"object", "list"}, {"data", Json::array({std::move(model_obj)})}};
     return payload.dump();
 }
 
 std::string make_model_object(const std::string& model_id, std::int64_t created,
-                              std::uint32_t max_model_len) {
-    // vLLM/llama.cpp-compatible discovery metadata for the configured per-request context limit.
-    const Json payload = {{"id", model_id},
-                          {"object", "model"},
-                          {"created", created},
-                          {"owned_by", "qwengine"},
-                          {"max_model_len", max_model_len}};
+                              std::uint32_t max_model_len,
+                              std::uint32_t config_max_position_embeddings) {
+    // vLLM/llama.cpp-compatible discovery metadata for the configured per-request context limit
+    // and the checkpoint's architectural max_position_embeddings (ModelConfig::max_positions).
+    Json payload = {{"id", model_id},
+                    {"object", "model"},
+                    {"created", created},
+                    {"owned_by", "qwengine"},
+                    {"max_model_len", max_model_len}};
+    if (config_max_position_embeddings > 0) {
+        payload["config_max_position_embeddings"] = config_max_position_embeddings;
+    }
     return payload.dump();
 }
 

@@ -19,10 +19,11 @@ namespace {
 using Json = nlohmann::json;
 
 struct CompletionUsage {
-    int prompt_tokens     = 0;
-    int completion_tokens = 0;
-    int cached_tokens     = 0;
-    int reasoning_tokens  = 0;
+    int prompt_tokens             = 0;
+    int completion_tokens         = 0;
+    int cached_tokens             = 0;
+    int reasoning_tokens          = 0;
+    bool thinking_control_applied = false;
 };
 
 struct CompletionTimings {
@@ -162,15 +163,17 @@ Json usage_json(const CompletionUsage& usage) {
                 {"completion_tokens", usage.completion_tokens},
                 {"completion_tokens_details",
                  Json{{"reasoning_tokens", std::max(0, usage.reasoning_tokens)}}},
-                {"total_tokens", usage.prompt_tokens + usage.completion_tokens}};
+                {"total_tokens", usage.prompt_tokens + usage.completion_tokens},
+                {"thinking_control_applied", usage.thinking_control_applied}};
 }
 
 CompletionUsage usage_from(const GenerationOutcome& outcome) {
     return CompletionUsage{
-        .prompt_tokens     = outcome.prompt_tokens,
-        .completion_tokens = outcome.completion_tokens,
-        .cached_tokens     = static_cast<int>(outcome.metrics.reused_prompt_tokens),
-        .reasoning_tokens  = outcome.reasoning_tokens,
+        .prompt_tokens            = outcome.prompt_tokens,
+        .completion_tokens        = outcome.completion_tokens,
+        .cached_tokens            = static_cast<int>(outcome.metrics.reused_prompt_tokens),
+        .reasoning_tokens         = outcome.reasoning_tokens,
+        .thinking_control_applied = outcome.thinking.applied,
     };
 }
 
@@ -181,19 +184,24 @@ Json base_payload(const OpenAIChatResponseIdentity& identity, const char* object
                 {"model", identity.model}};
 }
 
-Json stream_choice(Json delta, Json finish_reason = nullptr) {
-    return Json{{"index", 0},
-                {"delta", std::move(delta)},
-                {"logprobs", nullptr},
-                {"finish_reason", std::move(finish_reason)}};
+Json stream_choice(Json delta, Json finish_reason = nullptr,
+                   const std::vector<qwengine::TokenId>* token_ids = nullptr) {
+    Json choice = {{"index", 0},
+                   {"delta", std::move(delta)},
+                   {"logprobs", nullptr},
+                   {"finish_reason", std::move(finish_reason)}};
+    if (token_ids != nullptr) { choice["token_ids"] = *token_ids; }
+    return choice;
 }
 
 std::string event(Json payload) { return "data: " + payload.dump() + "\n\n"; }
 
 std::string chunk(const OpenAIChatResponseIdentity& identity, Json delta, Json finish_reason,
-                  bool include_usage, Json timings = nullptr) {
+                  bool include_usage, Json timings = nullptr,
+                  const std::vector<qwengine::TokenId>* token_ids = nullptr) {
     Json payload       = base_payload(identity, "chat.completion.chunk");
-    payload["choices"] = Json::array({stream_choice(std::move(delta), std::move(finish_reason))});
+    payload["choices"] = Json::array(
+        {stream_choice(std::move(delta), std::move(finish_reason), token_ids)});
     if (include_usage) { payload["usage"] = nullptr; }
     if (!timings.is_null()) { payload["timings"] = std::move(timings); }
     return event(std::move(payload));
@@ -226,7 +234,8 @@ OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model)
 }
 
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
-                                          const GenerationOutcome& outcome) {
+                                          const GenerationOutcome& outcome,
+                                          bool return_token_ids) {
     Json message = {{"role", "assistant"}, {"content", outcome.text}, {"refusal", nullptr}};
     const bool has_tool_calls = !outcome.tool_calls.empty();
     // vLLM/SGLang-compatible reasoning_content preserves the Engine's Reasoning/Content split.
@@ -237,22 +246,34 @@ std::string make_chat_completion_response(const OpenAIChatResponseIdentity& iden
         message["tool_calls"] = tool_calls_json(calls, false);
     }
 
+    Json choice = {
+        {"index", 0},
+        {"message", std::move(message)},
+        {"logprobs", nullptr},
+        {"finish_reason",
+         has_tool_calls ? Json("tool_calls") : Json(finish_reason(outcome.finish_reason))},
+    };
+    if (return_token_ids) { choice["token_ids"] = outcome.generated_token_ids; }
+
     Json payload       = base_payload(identity, "chat.completion");
-    payload["choices"] = Json::array(
-        {Json{{"index", 0},
-              {"message", std::move(message)},
-              {"logprobs", nullptr},
-              {"finish_reason",
-               has_tool_calls ? Json("tool_calls") : Json(finish_reason(outcome.finish_reason))}}});
+    payload["choices"] = Json::array({std::move(choice)});
     payload["usage"]   = usage_json(usage_from(outcome));
     payload["timings"] = timings_json(outcome_timings(outcome));
+    if (outcome.snapshot_id && !outcome.snapshot_id->empty()) {
+        payload["snapshot_id"] = *outcome.snapshot_id;
+    }
+    if (outcome.metrics.state_restore_ms > 0.0) {
+        payload["timings"]["state_restore_ms"] = outcome.metrics.state_restore_ms;
+    }
     return payload.dump();
 }
 
 OpenAIChatStream::OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,
-                                   bool timings_per_token, bool return_progress)
+                                   bool timings_per_token, bool return_progress,
+                                   bool return_token_ids)
     : identity_(std::move(identity)), include_usage_(include_usage),
-      timings_per_token_(timings_per_token), return_progress_(return_progress) {}
+      timings_per_token_(timings_per_token), return_progress_(return_progress),
+      return_token_ids_(return_token_ids) {}
 
 std::string OpenAIChatStream::start() {
     if (started_ || finished_) { throw std::logic_error("OpenAI Chat stream already started"); }
@@ -369,15 +390,19 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
                                include_usage_, output_timings));
     }
 
+    const std::vector<qwengine::TokenId>* terminal_token_ids =
+        return_token_ids_ ? &outcome.generated_token_ids : nullptr;
     if (!outcome.tool_calls.empty()) {
         const std::vector<ToolCall> calls = materialize_tool_calls(outcome.tool_calls);
         events.push_back(chunk(identity_, Json{{"tool_calls", tool_calls_json(calls, true)}},
                                nullptr, include_usage_, output_timings));
         events.push_back(chunk(identity_, Json::object(), "tool_calls", include_usage_,
-                               include_usage_ ? Json(nullptr) : final_timings));
+                               include_usage_ ? Json(nullptr) : final_timings,
+                               terminal_token_ids));
     } else {
         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome.finish_reason),
-                               include_usage_, include_usage_ ? Json(nullptr) : final_timings));
+                               include_usage_, include_usage_ ? Json(nullptr) : final_timings,
+                               terminal_token_ids));
     }
     if (include_usage_) {
         events.push_back(usage_chunk(identity_, usage_from(outcome), final_timings));

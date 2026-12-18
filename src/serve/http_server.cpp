@@ -2,12 +2,16 @@
 // qwengine changes: Chat Completions/models/health routes only; spdlog request and stats lines.
 #include "serve/http_server.h"
 
+#include "core/model_dims.h"
+#include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,6 +25,22 @@ void write_internal_error(httplib::Response& res, const std::string& message) {
     error.type    = "internal_error";
     error.message = message;
     write_openai_error(res, error);
+}
+
+bool parse_bounded_int32(const RequestJson& value, std::int64_t min_inclusive,
+                         std::int64_t max_exclusive, std::int32_t& out) {
+    if (!value.is_number_integer()) { return false; }
+    if (value.is_number_unsigned()) {
+        const auto raw = value.get<std::uint64_t>();
+        if (min_inclusive > 0 && raw < static_cast<std::uint64_t>(min_inclusive)) { return false; }
+        if (raw >= static_cast<std::uint64_t>(max_exclusive)) { return false; }
+        out = static_cast<std::int32_t>(raw);
+        return true;
+    }
+    const auto raw = value.get<std::int64_t>();
+    if (raw < min_inclusive || raw >= max_exclusive) { return false; }
+    out = static_cast<std::int32_t>(raw);
+    return true;
 }
 
 } // namespace
@@ -156,10 +176,34 @@ void HttpServer::register_routes() {
         });
 
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
-        const bool available = service_ != nullptr && service_->is_available();
-        res.status           = available ? 200 : 503;
-        res.set_content(nlohmann::json{{"status", available ? "ok" : "unavailable"}}.dump(),
-                        "application/json");
+        const bool available       = service_ != nullptr && service_->is_available();
+        const bool state_snapshots = available;
+        const qwengine::EngineOptions& eng =
+            service_ != nullptr ? service_->engine_options() : options_.engine;
+        const std::string overlay_path =
+            eng.overlay_path.empty() ? std::string{} : eng.overlay_path.string();
+        const std::string overlay_sha256 =
+            service_ != nullptr ? service_->overlay_sha256() : std::string{};
+        const std::uint32_t config_max_pos_emb =
+            service_ != nullptr ? service_->config_max_position_embeddings() : 0U;
+        res.status = available ? 200 : 503;
+        res.set_content(
+            nlohmann::json{
+                {"status", available ? "ok" : "unavailable"},
+                {"state_snapshots", state_snapshots},
+                {"fork_supported", state_snapshots},
+                {"max_context", eng.max_context},
+                {"config_max_position_embeddings", config_max_pos_emb},
+                {"dense_bf16_from", eng.dense_bf16 ? 0 : eng.dense_bf16_from},
+                {"moe_topk", eng.moe_routing.effective_base_k()},
+                {"max_pending_requests", eng.max_pending_requests},
+                {"pending_timeout_ms", eng.pending_timeout_ms},
+                {"max_concurrent_slots", 1},
+                {"overlay_path", overlay_path},
+                {"overlay_sha256", overlay_sha256},
+            }
+                .dump(),
+            "application/json");
     });
     server_.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
         handle_models(req, res);
@@ -175,11 +219,39 @@ void HttpServer::register_routes() {
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_responses(req, res);
                  });
+    server_.Post("/v1/state/snapshot",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_state_snapshot(req, res);
+                 });
+    server_.Post("/v1/state/fork",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_state_snapshot(req, res);
+                 });
+    server_.Get("/v1/state/snapshots",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_state_snapshots_list(req, res);
+                });
+    server_.Delete(R"(/v1/state/snapshot/(.+))",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       handle_state_snapshot_delete(req, res);
+                   });
+    server_.Post("/v1/state/clear",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_state_clear(req, res);
+                 });
+    server_.Post("/v1/token_logprobs",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_token_logprobs(req, res);
+                 });
 }
 
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
+    const qwengine::EngineOptions& eng =
+        service_ != nullptr ? service_->engine_options() : options_.engine;
+    const std::uint32_t config_max_pos_emb =
+        service_ != nullptr ? service_->config_max_position_embeddings() : 0U;
     res.set_content(
-        make_models_list(options_.model_id, unix_time_now(), options_.engine.max_context),
+        make_models_list(options_.model_id, unix_time_now(), eng.max_context, config_max_pos_emb),
         "application/json");
 }
 
@@ -194,9 +266,193 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
         write_openai_error(res, error);
         return;
     }
+    const qwengine::EngineOptions& eng =
+        service_ != nullptr ? service_->engine_options() : options_.engine;
+    const std::uint32_t config_max_pos_emb =
+        service_ != nullptr ? service_->config_max_position_embeddings() : 0U;
     res.set_content(
-        make_model_object(options_.model_id, unix_time_now(), options_.engine.max_context),
+        make_model_object(options_.model_id, unix_time_now(), eng.max_context, config_max_pos_emb),
         "application/json");
+}
+
+void HttpServer::handle_state_snapshot(const httplib::Request& req, httplib::Response& res) {
+    using Json       = nlohmann::json;
+    RequestJson body = req.body.empty() ? RequestJson::object() : parse_json_body(req);
+    if (!body.is_object()) {
+        ApiError err{.status = 400, .message = "request body must be a JSON object"};
+        write_openai_error(res, err);
+        return;
+    }
+
+    std::string snapshot_id;
+    if (body.contains("snapshot_id") && body.at("snapshot_id").is_string()) {
+        snapshot_id = body.at("snapshot_id").get<std::string>();
+    } else if (body.contains("snapshot_tag") && body.at("snapshot_tag").is_string()) {
+        snapshot_id = body.at("snapshot_tag").get<std::string>();
+    } else if (body.contains("branch_tag") && body.at("branch_tag").is_string()) {
+        snapshot_id = body.at("branch_tag").get<std::string>();
+    }
+    std::optional<std::string> parent_snapshot;
+    if (body.contains("parent_snapshot") && !body.at("parent_snapshot").is_null()) {
+        if (!body.at("parent_snapshot").is_string() ||
+            body.at("parent_snapshot").get<std::string>().empty()) {
+            ApiError err{.status = 400, .message = "parent_snapshot must be a non-empty string"};
+            write_openai_error(res, err);
+            return;
+        }
+        parent_snapshot = body.at("parent_snapshot").get<std::string>();
+    }
+
+    std::vector<qwengine::TokenId> prefix_tokens;
+    const std::vector<qwengine::TokenId>* tokens_ptr = nullptr;
+    std::optional<OpenAIChatRequest> chat_req;
+    const GenerationRequest* chat_ptr = nullptr;
+
+    if (body.contains("prefix_tokens") && !body.at("prefix_tokens").is_null()) {
+        const RequestJson& arr = body.at("prefix_tokens");
+        if (!arr.is_array() || arr.empty()) {
+            ApiError err{.status = 400, .message = "prefix_tokens must be a non-empty integer array"};
+            write_openai_error(res, err);
+            return;
+        }
+        prefix_tokens.reserve(arr.size());
+        for (const RequestJson& v : arr) {
+            if (!v.is_number_integer()) {
+                ApiError err{.status = 400, .message = "prefix_tokens entries must be integers"};
+                write_openai_error(res, err);
+                return;
+            }
+            qwengine::TokenId tok = 0;
+            if (!parse_bounded_int32(v, 0, qwengine::dims::kVocab, tok)) {
+                ApiError err{.status  = 400,
+                             .message = "prefix_tokens entries must be in [0, vocab_size)"};
+                write_openai_error(res, err);
+                return;
+            }
+            prefix_tokens.push_back(tok);
+        }
+        tokens_ptr = &prefix_tokens;
+    } else if (body.contains("messages") && !body.at("messages").is_null()) {
+        if (!body.contains("model") || body.at("model").is_null()) {
+            body["model"] = options_.model_id;
+        }
+        RequestLimits limits;
+        limits.default_max_tokens = options_.default_max_tokens;
+        chat_req                  = parse_chat_completion_request(body, limits);
+        chat_ptr                  = &chat_req->generation;
+    }
+
+    const qwengine::StateSnapshotInfo info = service_->create_state_snapshot(
+        chat_ptr, tokens_ptr, std::move(snapshot_id), std::move(parent_snapshot));
+    res.set_content(Json{{"snapshot_id", info.snapshot_id},
+                         {"position", info.position},
+                         {"reused_tokens", info.reused_tokens},
+                         {"prefilled_tokens", info.prefilled_tokens},
+                         {"storage", info.storage},
+                         {"snapshot_bytes", info.snapshot_bytes},
+                         {"prefill_ms", info.prefill_ms},
+                         {"snapshot_ms", info.snapshot_ms}}
+                        .dump(),
+                    "application/json");
+}
+
+void HttpServer::handle_state_snapshots_list(const httplib::Request&, httplib::Response& res) {
+    using Json = nlohmann::json;
+    const auto list = service_->list_state_snapshots();
+    Json arr        = Json::array();
+    for (const auto& info : list) {
+        arr.push_back(Json{{"snapshot_id", info.snapshot_id},
+                           {"position", info.position},
+                           {"storage", info.storage},
+                           {"snapshot_bytes", info.snapshot_bytes}});
+    }
+    res.set_content(Json{{"snapshots", std::move(arr)}}.dump(), "application/json");
+}
+
+void HttpServer::handle_state_snapshot_delete(const httplib::Request& req, httplib::Response& res) {
+    const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+    const bool deleted   = service_->delete_state_snapshot(id);
+    res.status           = deleted ? 200 : 404;
+    res.set_content(nlohmann::json{{"snapshot_id", id}, {"deleted", deleted}}.dump(),
+                    "application/json");
+}
+
+void HttpServer::handle_state_clear(const httplib::Request&, httplib::Response& res) {
+    service_->clear_state_snapshots();
+    res.set_content(nlohmann::json{{"cleared", true}}.dump(), "application/json");
+}
+
+void HttpServer::handle_token_logprobs(const httplib::Request& req, httplib::Response& res) {
+    using Json       = nlohmann::json;
+    RequestJson body = parse_json_body(req);
+    if (!body.is_object()) {
+        ApiError err{.status = 400, .message = "request body must be a JSON object"};
+        write_openai_error(res, err);
+        return;
+    }
+    std::int32_t start_idx = 1;
+    if (body.contains("start_idx") && !body.at("start_idx").is_null()) {
+        const RequestJson& sv = body.at("start_idx");
+        if (!sv.is_number_integer()) {
+            ApiError err{.status = 400, .message = "start_idx must be an integer"};
+            write_openai_error(res, err);
+            return;
+        }
+        if (!parse_bounded_int32(
+                sv, 1, std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1, start_idx)) {
+            ApiError err{.status = 400, .message = "start_idx is out of range"};
+            write_openai_error(res, err);
+            return;
+        }
+    }
+
+    qwengine::TokenLogprobsResult result;
+    if (body.contains("token_ids") && !body.at("token_ids").is_null()) {
+        const RequestJson& arr = body.at("token_ids");
+        if (!arr.is_array() || arr.size() < 2) {
+            ApiError err{.status = 400, .message = "token_ids must be an array of >= 2 integers"};
+            write_openai_error(res, err);
+            return;
+        }
+        std::vector<qwengine::TokenId> ids;
+        ids.reserve(arr.size());
+        for (const RequestJson& v : arr) {
+            if (!v.is_number_integer()) {
+                ApiError err{.status = 400, .message = "token_ids entries must be integers"};
+                write_openai_error(res, err);
+                return;
+            }
+            qwengine::TokenId tok = 0;
+            if (!parse_bounded_int32(v, 0, qwengine::dims::kVocab, tok)) {
+                ApiError err{.status  = 400,
+                             .message = "token_ids entries must be in [0, vocab_size)"};
+                write_openai_error(res, err);
+                return;
+            }
+            ids.push_back(tok);
+        }
+        result = service_->compute_token_logprobs(std::move(ids), start_idx);
+    } else if (body.contains("messages") && !body.at("messages").is_null()) {
+        if (!body.contains("model") || body.at("model").is_null()) {
+            body["model"] = options_.model_id;
+        }
+        RequestLimits limits;
+        limits.default_max_tokens = options_.default_max_tokens;
+        OpenAIChatRequest parsed  = parse_chat_completion_request(body, limits);
+        result                    = service_->compute_chat_token_logprobs(parsed.generation, start_idx);
+    } else {
+        ApiError err{.status = 400, .message = "token_ids or messages is required"};
+        write_openai_error(res, err);
+        return;
+    }
+
+    res.set_content(Json{{"token_ids", result.token_ids},
+                         {"start_idx", result.start_idx},
+                         {"logprobs", result.logprobs},
+                         {"reused_tokens", result.reused_tokens},
+                         {"elapsed_ms", result.elapsed_ms}}
+                        .dump(),
+                    "application/json");
 }
 
 bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }

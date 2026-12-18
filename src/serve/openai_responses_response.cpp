@@ -34,6 +34,7 @@ Json responses_usage_json(const GenerationOutcome& outcome) {
         {"output_tokens", output_tokens},
         {"output_tokens_details", Json{{"reasoning_tokens", reasoning_tokens}}},
         {"total_tokens", input_tokens + output_tokens},
+        {"thinking_control_applied", outcome.thinking.applied},
     };
 }
 
@@ -125,9 +126,12 @@ std::string make_responses_response(const OpenAIResponsesIdentity& identity,
     const char* status      = incomplete ? "incomplete" : "completed";
     Json incomplete_details = incomplete ? Json{{"reason", "max_output_tokens"}} : Json(nullptr);
 
-    return make_response_envelope(identity, status, std::move(output_items),
-                                  responses_usage_json(outcome), std::move(incomplete_details))
-        .dump();
+    Json env = make_response_envelope(identity, status, std::move(output_items),
+                                      responses_usage_json(outcome), std::move(incomplete_details));
+    if (outcome.snapshot_id && !outcome.snapshot_id->empty()) {
+        env["snapshot_id"] = *outcome.snapshot_id;
+    }
+    return env.dump();
 }
 
 OpenAIResponsesStream::OpenAIResponsesStream(OpenAIResponsesIdentity identity)
@@ -350,6 +354,9 @@ std::vector<std::string> OpenAIResponsesStream::finish(const GenerationOutcome& 
     Json final_response =
         make_response_envelope(identity_, status, std::move(final_output_items),
                                responses_usage_json(outcome), std::move(incomplete_details));
+    if (outcome.snapshot_id && !outcome.snapshot_id->empty()) {
+        final_response["snapshot_id"] = *outcome.snapshot_id;
+    }
     out.push_back(emit(final_event, Json{{"response", std::move(final_response)}}));
     return out;
 }

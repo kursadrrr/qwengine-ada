@@ -33,12 +33,13 @@ public:
 
     // Evaluates routed experts for M in [1, 8] tokens:
     //   x_bf16 : host BF16 bits [M][2048]
-    //   idx    : host int32 [M][8]; slots with idx < 0 are skipped
-    //   wts    : host float [M][8]
+    //   idx    : host int32 [M][top_k]; slots with idx < 0 are skipped
+    //   wts    : host float [M][top_k]
     //   experts: host pointers to layer NVFP4 experts (w13, w13_scale, factors, w2, w2_scale, w2_factor)
     //   y_out  : host FP32 [M][2048] (overwritten with weighted routed expert sum; zeroed if no active slots)
     void eval_decode(const std::uint16_t* x_bf16, std::int32_t M, const std::int32_t* idx,
-                     const float* wts, const Nvfp4Experts& experts, float* y_out);
+                     const float* wts, const Nvfp4Experts& experts, float* y_out,
+                     std::int32_t top_k = dims::kTopK);
 
 private:
     struct Impl;

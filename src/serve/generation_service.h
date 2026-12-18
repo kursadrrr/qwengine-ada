@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -39,11 +40,13 @@ struct GenerationMetrics {
     std::vector<std::uint64_t> speculative_accepted_per_position;
     // Prompt tokens restored from a session snapshot (OpenAI usage cached_tokens).
     std::uint32_t reused_prompt_tokens = 0;
+    double state_restore_ms            = 0.0;
 };
 
 struct GenerationOutcome {
     std::string text;
     std::string reasoning;
+    std::vector<qwengine::TokenId> generated_token_ids;
     std::vector<qwengine::GeneratedToolCall> tool_calls;
     qwengine::ToolCallParseDiagnostics tool_call_parse;
     int prompt_tokens     = 0;
@@ -52,11 +55,19 @@ struct GenerationOutcome {
     qwengine::ThinkingBudgetStats thinking;
     qwengine::FinishReason finish_reason = qwengine::FinishReason::OutputLimit;
     std::optional<std::string> matched_stop_string;
+    std::optional<std::string> snapshot_id;
     GenerationMetrics metrics;
 };
 
 // Builds the protocol outcome from an Engine result (engine-independent).
 GenerationOutcome make_generation_outcome(qwengine::GenerationResult result, double prepare_seconds);
+
+// Computes lowercase hex SHA-256 of a file (returns empty string if path is empty or unreadable).
+[[nodiscard]] std::string compute_file_sha256_hex(const std::filesystem::path& path);
+
+// Resolves directory overlays (<dir>/overlay.safetensors, matching SafetensorsModel::apply_overlay)
+// and computes lowercase hex SHA-256 of the effective overlay file.
+[[nodiscard]] std::string compute_overlay_sha256_hex(const std::filesystem::path& overlay_path);
 
 struct StreamSink {
     std::function<void(const qwengine::GenerationStart& start)> on_start;
@@ -97,6 +108,10 @@ public:
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
     [[nodiscard]] const qwengine::EngineOptions& engine_options() const { return engine_->options(); }
+    [[nodiscard]] std::uint32_t config_max_position_embeddings() const {
+        return engine_->config_max_position_embeddings();
+    }
+    [[nodiscard]] const std::string& overlay_sha256() const noexcept { return overlay_sha256_; }
     [[nodiscard]] qwengine::LoadSummary load_summary() const { return engine_->load_summary(); }
     [[nodiscard]] qwengine::MemorySummary memory_summary() const { return engine_->memory_summary(); }
     [[nodiscard]] qwengine::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
@@ -117,6 +132,23 @@ public:
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
                           std::function<bool()> is_cancelled = {});
 
+    // Named state forking API (supports chat request, raw prefix_tokens, or current state).
+    qwengine::StateSnapshotInfo create_state_snapshot(
+        const GenerationRequest* request,
+        const std::vector<qwengine::TokenId>* prefix_tokens,
+        std::string snapshot_id                    = {},
+        std::optional<std::string> parent_snapshot = {});
+    [[nodiscard]] std::vector<qwengine::StateSnapshotInfo> list_state_snapshots() const;
+    bool delete_state_snapshot(std::string_view snapshot_id);
+    void clear_state_snapshots();
+
+    // Per-token prefill logprobs (accepts raw token_ids OR renders a chat GenerationRequest).
+    qwengine::TokenLogprobsResult compute_token_logprobs(
+        std::vector<qwengine::TokenId> token_ids, std::int32_t start_idx = 1,
+        std::optional<qwengine::MoeRoutingConfig> moe_routing = {});
+    qwengine::TokenLogprobsResult compute_chat_token_logprobs(
+        const GenerationRequest& request, std::int32_t start_idx = 1);
+
     void warmup();
 
 private:
@@ -134,6 +166,7 @@ private:
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
 
     ServeOptions options_;
+    std::string overlay_sha256_;
     std::unique_ptr<qwengine::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
 };

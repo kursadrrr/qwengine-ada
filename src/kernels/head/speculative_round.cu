@@ -214,7 +214,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 int a     = 0;
                 int tstar = 0;
                 for (int i = 0; i <= extent; ++i) {
-                    const int selected = workspace.dist_idx[sampling_dist_offset(i, 0)];
+                    const int selected = __ldcg(&workspace.dist_idx[sampling_dist_offset(i, 0)]);
                     if (i < extent && selected == drafts[i]) {
                         a = i + 1;
                         continue;
@@ -249,9 +249,19 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             int a              = 0;
             int tstar          = 0;
             for (int i = 0; i <= extent; ++i) {
-                const int n            = workspace.dist_support[i];
-                const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
-                const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+                const int n_raw = __ldcg(&workspace.dist_support[i]);
+                const int n     = n_raw < 0 ? 0
+                                            : (n_raw < kSamplerCandidateCap ? n_raw
+                                                                            : kSamplerCandidateCap);
+                const int base  = sampling_dist_offset(i, 0);
+                int local_idx[kSamplerCandidateCap];
+                float local_prob[kSamplerCandidateCap];
+                for (int j = 0; j < n; ++j) {
+                    local_idx[j]  = __ldcg(&workspace.dist_idx[base + j]);
+                    local_prob[j] = __ldcg(&workspace.dist_prob[base + j]);
+                }
+                const int* dist_idx    = local_idx;
+                const float* dist_prob = local_prob;
                 if (i < extent) {
                     const int d = drafts[i];
                     float pd    = 0.0f;

@@ -112,10 +112,16 @@ struct GenerationRequest {
     int max_tokens                       = 0; // resolved budget; zero means immediate output limit
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
+    bool disable_thinking_control = false;    // harvest-only bypass of synthetic </think> injection
     std::optional<ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     SamplingParams sampling;
+    // Optional per-request MoE routing override and named state forking controls.
+    std::optional<MoeRoutingConfig> moe_routing;
+    std::optional<std::string> parent_snapshot;
+    std::optional<std::string> snapshot_tag;
+    bool fork_from_prefix = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None;

@@ -33,13 +33,14 @@
 namespace qwengine::kernels {
 namespace {
 
-constexpr int kH    = dims::kHidden;          // 2048
-constexpr int kI    = dims::kExpertInter;     // 512
-constexpr int kTopK = dims::kTopK;            // 8
-constexpr int kMaxM = dims::kMaxStepTokens;   // 8
-constexpr int kMaxU = kMaxM * kTopK;          // 64
+constexpr int kH       = dims::kHidden;          // 2048
+constexpr int kI       = dims::kExpertInter;     // 512
+constexpr int kTopK    = dims::kTopK;            // 8
+constexpr int kMaxTopK = dims::kMaxTopK;         // 16
+constexpr int kMaxM    = dims::kMaxStepTokens;   // 8
+constexpr int kMaxU    = kMaxM * kMaxTopK;       // 128
 
-static_assert(kH == 2048 && kI == 512 && kTopK == 8 && kMaxM == 8);
+static_assert(kH == 2048 && kI == 512 && kTopK == 8 && kMaxTopK == 16 && kMaxM == 8);
 
 // Exact FP4 E2M1 -> BF16 bit pattern LUT (indices 0..15).
 // {+0, +0.5, +1, +1.5, +2, +3, +4, +6, -0, -0.5, -1, -1.5, -2, -3, -4, -6}
@@ -411,6 +412,7 @@ struct CpuMoeExecutor::Impl {
 
     // Shared job descriptor (written before epoch release, read-only during phase).
     int M = 0;
+    int top_k = kTopK;
     int U = 0;
     Nvfp4Experts experts{};
     const float* wts = nullptr;
@@ -421,7 +423,7 @@ struct CpuMoeExecutor::Impl {
     std::array<int, kMaxU> u_exp{};
     std::array<int, kMaxU> u_ntoks{};
     std::array<std::array<int, kMaxM>, kMaxU> u_toks{};
-    std::array<std::array<std::uint8_t, kMaxM>, kMaxU> u_kmask{};
+    std::array<std::array<std::uint16_t, kMaxM>, kMaxU> u_kmask{};
     std::array<int, kMaxU> u_order{};  // expert indices sorted descending by u_ntoks
     alignas(64) std::atomic<int> next_u{0};
 
@@ -619,9 +621,9 @@ struct CpuMoeExecutor::Impl {
             tok_ids[m]  = t;
             a_ptrs[m]   = act_base + std::size_t(m) * std::size_t(act_stride);
             float wsum  = 0.0f;
-            std::uint8_t km = u_kmask[std::size_t(u)][std::size_t(m)];
-            for (int k = 0; k < kTopK; ++k) {
-                if (km & (1u << k)) wsum += wts[t * kTopK + k];
+            std::uint16_t km = u_kmask[std::size_t(u)][std::size_t(m)];
+            for (int k = 0; k < top_k; ++k) {
+                if (km & (1u << k)) wsum += wts[t * top_k + k];
             }
             tok_scale[m] = wf * wsum;
         }
@@ -739,21 +741,25 @@ int CpuMoeExecutor::num_threads() const noexcept { return impl_->n_threads; }
 
 void CpuMoeExecutor::eval_decode(const std::uint16_t* x_bf16, std::int32_t M,
                                  const std::int32_t* idx, const float* wts,
-                                 const Nvfp4Experts& experts, float* y_out) {
+                                 const Nvfp4Experts& experts, float* y_out, std::int32_t top_k) {
     if (M <= 0 || M > kMaxM) {
         throw std::invalid_argument("CpuMoeExecutor::eval_decode: M must be in 1..8");
     }
+    if (top_k <= 0 || top_k > kMaxTopK) {
+        throw std::invalid_argument("CpuMoeExecutor::eval_decode: top_k must be in 1..16");
+    }
     Impl& im = *impl_;
     im.M       = M;
+    im.top_k   = top_k;
     im.experts = experts;
     im.wts     = wts;
     im.y_out   = y_out;
 
-    // Deduplicate active experts (idx >= 0) across all M * 8 slots.
+    // Deduplicate active experts (idx >= 0) across all M * top_k slots.
     int u_count = 0;
     for (int t = 0; t < M; ++t) {
-        for (int k = 0; k < kTopK; ++k) {
-            const int e = idx[t * kTopK + k];
+        for (int k = 0; k < top_k; ++k) {
+            const int e = idx[t * top_k + k];
             if (e < 0) continue;
             int found = -1;
             for (int u = 0; u < u_count; ++u) {
@@ -782,7 +788,7 @@ void CpuMoeExecutor::eval_decode(const std::uint16_t* x_bf16, std::int32_t M,
                 im.u_ntoks[std::size_t(found)]                      = nt + 1;
             }
             im.u_kmask[std::size_t(found)][std::size_t(m_slot)] |=
-                static_cast<std::uint8_t>(1u << k);
+                static_cast<std::uint16_t>(1u << k);
         }
     }
     im.U = u_count;

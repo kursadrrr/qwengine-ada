@@ -363,6 +363,32 @@ std::vector<std::byte> SafetensorsModel::read(std::string_view name) const {
     return out;
 }
 
+std::size_t SafetensorsModel::apply_overlay(const std::filesystem::path& overlay_path) {
+    if (overlay_path.empty()) { return 0; }
+    namespace fs = std::filesystem;
+    fs::path resolved = overlay_path;
+    if (fs::is_directory(resolved) && fs::exists(resolved / "overlay.safetensors")) {
+        resolved = resolved / "overlay.safetensors";
+    }
+    SafetensorsModel overlay(resolved);
+    for (const auto& [name, ref] : overlay.index_) {
+        const auto base_it = index_.find(name);
+        if (base_it == index_.end()) {
+            throw std::runtime_error("safetensors overlay " + overlay_path.string() +
+                                     ": unknown tensor " + name);
+        }
+        const SafetensorsTensor& base = *base_it->second.tensor;
+        if (base.dtype != ref.tensor->dtype || base.shape != ref.tensor->shape) {
+            throw std::runtime_error("safetensors overlay " + overlay_path.string() +
+                                     ": dtype/shape mismatch for " + name);
+        }
+    }
+    const std::size_t count = overlay.index_.size();
+    for (auto& f : overlay.files_) { files_.push_back(std::move(f)); }
+    for (const auto& [name, ref] : overlay.index_) { index_[name] = ref; }
+    return count;
+}
+
 UploadRequest upload_request(const SafetensorsFile& file, const SafetensorsTensor& tensor,
                              void* dst) {
     return UploadRequest{&file, tensor.offset, tensor.bytes, dst};

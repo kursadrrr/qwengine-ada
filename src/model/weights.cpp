@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/math.h"
+#include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "model/expert_offload.h"
 #include "model/step_kernels.h"
@@ -63,6 +64,8 @@ struct DensePlanItem {
     std::int32_t k = 0;  // 1 for 1D F32
     std::vector<std::string> srcs;
     bool grup_permute = false;
+    bool want_bf16    = false;
+    bool keep_fp8     = true;
     std::uint64_t data_off   = 0;
     std::uint64_t scale_off  = 0;
     std::uint64_t bf16_off   = 0;
@@ -125,17 +128,23 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     DenseBuilder b;
     b.dense_bf16 = options.dense_bf16;
 
+    bool cur_bf16_scope = false;
     auto add_fp8 = [&](Fp8Weight* dst, std::int32_t n, std::int32_t k,
-                       std::vector<std::string> srcs, bool grup = false) {
+                       std::vector<std::string> srcs, bool grup = false,
+                       bool force_keep_fp8 = false) {
         DensePlanItem it;
         it.kind         = DenseKind::Fp8Row;
         it.n            = n;
         it.k            = k;
         it.srcs         = std::move(srcs);
         it.grup_permute = grup;
-        it.data_off     = b.alloc_dense(std::uint64_t(n) * std::uint64_t(k));
-        it.scale_off    = b.alloc_dense(std::uint64_t(n) * sizeof(__nv_bfloat16));
-        if (options.dense_bf16) {
+        it.want_bf16    = options.dense_bf16 || cur_bf16_scope;
+        it.keep_fp8     = !it.want_bf16 || force_keep_fp8;
+        if (it.keep_fp8) {
+            it.data_off  = b.alloc_dense(std::uint64_t(n) * std::uint64_t(k));
+            it.scale_off = b.alloc_dense(std::uint64_t(n) * sizeof(__nv_bfloat16));
+        }
+        if (it.want_bf16) {
             it.bf16_off = b.alloc_bf16(std::uint64_t(n) * std::uint64_t(k) * sizeof(__nv_bfloat16));
         }
         it.target_ptr = dst;
@@ -194,9 +203,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     };
 
     // Main model dense weights.
-    add_fp8(&w.lm_head_, kVocab, kHidden, {"lm_head.weight"});
+    const bool upper_bf16_enabled = (options.dense_bf16_from <= kLayers);
+    cur_bf16_scope = upper_bf16_enabled;
+    add_fp8(&w.lm_head_, kVocab, kHidden, {"lm_head.weight"}, false, options.keep_lm_head_fp8);
     add_mixer(w.mixer_, hfp + "hyper_connection_mixer");
     for (int i = 0; i < kLayers; ++i) {
+        cur_bf16_scope        = (i >= options.dense_bf16_from);
         LayerWeights& L       = w.layers_[std::size_t(i)];
         L.qsa                 = is_qsa_layer(i);
         const std::string pfx = hfp + "layers." + std::to_string(i);
@@ -229,6 +241,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     }
 
     // MTP dense weights.
+    cur_bf16_scope = false;
     const bool has_mtp = options.load_mtp_experts && model.contains("mtp.fc_embedding.weight");
     if (has_mtp) {
         add_fp8(&w.mtp_.fc_embedding, kHidden, kHidden, {"mtp.fc_embedding.weight"});
@@ -244,7 +257,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
     // Allocate device buffers for dense weights first so free VRAM reflects exact dense usage.
     w.dense_ = DeviceBuffer(align_up_u64(b.dense_cur));
-    if (options.dense_bf16 && b.bf16_cur > 0) {
+    if (b.bf16_cur > 0) {
         w.bf16_ = DeviceBuffer(align_up_u64(b.bf16_cur));
     }
 
@@ -265,9 +278,9 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     for (const auto& it : plan) {
         if (it.kind == DenseKind::Fp8Row) {
             auto* dst   = static_cast<Fp8Weight*>(it.target_ptr);
-            dst->codes  = d_base + it.data_off;
-            dst->scales = reinterpret_cast<const __nv_bfloat16*>(d_base + it.scale_off);
-            dst->bf16   = options.dense_bf16
+            dst->codes  = it.keep_fp8 ? (d_base + it.data_off) : nullptr;
+            dst->scales = it.keep_fp8 ? reinterpret_cast<const __nv_bfloat16*>(d_base + it.scale_off) : nullptr;
+            dst->bf16   = it.want_bf16
                               ? reinterpret_cast<const __nv_bfloat16*>(d16_base + it.bf16_off)
                               : nullptr;
             dst->n = it.n;
@@ -300,15 +313,17 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 std::memcpy(h_stage.data(), tmp_host.data() + std::size_t(r0) * std::size_t(it.k), nb);
                 CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb, cudaMemcpyHostToDevice, stream));
                 h2d_bytes += nb;
-                if (options.dense_bf16) {
+                if (it.want_bf16) {
                     CUDA_CHECK(cudaMemcpyAsync(
                         d16_base + it.bf16_off + std::size_t(r0) * std::size_t(it.k) * 2, d_stage.p,
                         nb, cudaMemcpyDeviceToDevice, stream));
                 }
-                kernels::quantize_bf16_to_fp8_row(
-                    static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
-                    d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
-                    reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
+                if (it.keep_fp8) {
+                    kernels::quantize_bf16_to_fp8_row(
+                        static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
+                        d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
+                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
+                }
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }
         } else if (it.kind == DenseKind::Bf16) {
@@ -328,12 +343,40 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             auto* dst  = static_cast<F32Weight*>(it.target_ptr);
             dst->data  = reinterpret_cast<const float*>(d_base + it.data_off);
             dst->count = it.n;
-            tmp_host.resize(std::size_t(it.n));
-            read_bf16_concat(model, it.srcs, it.n, tmp_host.data(), bytes_read);
             tmp_f32.resize(std::size_t(it.n));
             const float bias = (it.kind == DenseKind::F32OnePlus) ? 1.0f : 0.0f;
-            for (std::int32_t i = 0; i < it.n; ++i) {
-                tmp_f32[std::size_t(i)] = bias + bf16_to_f32(tmp_host[std::size_t(i)]);
+            std::int64_t done = 0;
+            for (const auto& name : it.srcs) {
+                const auto ref           = model.at(name);
+                const std::int64_t elems = ref->numel();
+                if (done + elems > it.n) {
+                    throw std::runtime_error("weights: size overflow reading " + name);
+                }
+                if (ref->dtype == "F32") {
+                    ref.file->read(*ref.tensor, tmp_f32.data() + done);
+                    if (bias != 0.0f) {
+                        for (std::int64_t i = 0; i < elems; ++i) {
+                            tmp_f32[std::size_t(done + i)] += bias;
+                        }
+                    }
+                } else if (ref->dtype == "BF16") {
+                    tmp_host.resize(std::size_t(elems));
+                    ref.file->read(*ref.tensor, tmp_host.data());
+                    for (std::int64_t i = 0; i < elems; ++i) {
+                        tmp_f32[std::size_t(done + i)] =
+                            bias + bf16_to_f32(tmp_host[std::size_t(i)]);
+                    }
+                } else {
+                    throw std::runtime_error("weights: expected BF16 or F32 for " + name +
+                                             ", got " + ref->dtype);
+                }
+                bytes_read += ref->bytes;
+                done += elems;
+            }
+            if (done != it.n) {
+                throw std::runtime_error("weights: element count mismatch for " + it.srcs.front() +
+                                         " (got " + std::to_string(done) + ", expected " +
+                                         std::to_string(it.n) + ")");
             }
             const std::size_t nb = std::size_t(it.n) * sizeof(float);
             CUDA_CHECK(cudaMemcpyAsync(d_base + it.data_off, tmp_f32.data(), nb,
@@ -406,12 +449,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             throw std::runtime_error("weights: embed_tokens.weight shape/dtype mismatch");
         }
         std::size_t free_vram = 0, total_vram = 0;
-        // Keep embed_tokens in host-mapped RAM whenever MoE offload is active so VRAM is reserved
-        // for GPU-resident MoE layers, KV state, and the dynamic expert cache.
+        // Keep embed_tokens in host-mapped RAM whenever MoE offload is active or remaining VRAM
+        // headroom would encroach on options.reserve_vram_bytes (state + workspace + draft + safety).
+        const std::uint64_t embed_headroom =
+            std::max<std::uint64_t>(4ull << 30, options.reserve_vram_bytes);
         const bool can_vram =
             (gpu_layers == kLayers) &&
             (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
-            (free_vram >= expect_bytes + (4ull << 30));
+            (free_vram >= expect_bytes + embed_headroom);
         if (can_vram) {
             w.embed_dev_ = DeviceBuffer(expect_bytes);
             auto* d_emb  = static_cast<std::uint8_t*>(w.embed_dev_.p);
@@ -774,26 +819,43 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
 void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream) {
     if (vocab.empty()) return;
-    const std::int32_t rows   = static_cast<std::int32_t>(vocab.size());
-    const std::uint64_t cb    = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
-    const std::uint64_t sb    = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
-    const std::uint64_t vb    = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
-    draft_ = DeviceBuffer(cb + sb + vb);
-    auto* base  = static_cast<std::uint8_t*>(draft_.p);
-    auto* codes = base;
-    auto* scales = reinterpret_cast<__nv_bfloat16*>(base + cb);
-    auto* d_voc  = reinterpret_cast<std::int32_t*>(base + cb + sb);
+    const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
+    const bool use_bf16     = (lm_head_.bf16 != nullptr);
+    if (!use_bf16 && lm_head_.codes == nullptr) {
+        throw std::logic_error("build_draft_head: lm_head has neither FP8 nor BF16 weights");
+    }
+    const std::uint64_t cb =
+        use_bf16 ? 0 : align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
+    const std::uint64_t sb =
+        use_bf16 ? 0 : align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
+    const std::uint64_t vb = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
+    const std::uint64_t bf16b =
+        use_bf16
+            ? align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden) * sizeof(__nv_bfloat16))
+            : 0;
+    draft_ = DeviceBuffer(cb + sb + vb + bf16b);
+    auto* base     = static_cast<std::uint8_t*>(draft_.p);
+    auto* codes    = use_bf16 ? nullptr : base;
+    auto* scales   = use_bf16 ? nullptr : reinterpret_cast<__nv_bfloat16*>(base + cb);
+    auto* d_voc    = reinterpret_cast<std::int32_t*>(base + cb + sb);
+    auto* bf16_dst = use_bf16 ? reinterpret_cast<__nv_bfloat16*>(base + cb + sb + vb) : nullptr;
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales, stream);
+    if (use_bf16) {
+        gather_bf16_rows(lm_head_.bf16, d_voc, rows, kHidden, bf16_dst, stream);
+    } else {
+        gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales,
+                        stream);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    draft_head_  = {codes, scales, nullptr, rows, kHidden};
+    draft_head_  = {codes, scales, bf16_dst, rows, kHidden};
     draft_vocab_ = d_voc;
 }
 
 void ModelWeights::update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16,
                                      cudaStream_t stream) {
-    if (!target.codes || !target.scales) {
+    if ((target.codes == nullptr) != (target.scales == nullptr) ||
+        (!target.codes && !target.bf16)) {
         throw std::invalid_argument("update_fp8_weight: null target");
     }
     if (target.bf16) {
@@ -802,9 +864,11 @@ void ModelWeights::update_fp8_weight(const Fp8Weight& target, const __nv_bfloat1
             std::size_t(target.n) * std::size_t(target.k) * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream));
     }
-    kernels::quantize_bf16_to_fp8_row(d_bf16, target.n, target.k,
-                                      const_cast<std::uint8_t*>(target.codes),
-                                      const_cast<__nv_bfloat16*>(target.scales), stream);
+    if (target.codes && target.scales) {
+        kernels::quantize_bf16_to_fp8_row(d_bf16, target.n, target.k,
+                                          const_cast<std::uint8_t*>(target.codes),
+                                          const_cast<__nv_bfloat16*>(target.scales), stream);
+    }
 }
 
 void ModelWeights::update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16,

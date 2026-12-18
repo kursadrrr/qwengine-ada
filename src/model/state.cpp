@@ -29,9 +29,10 @@ struct Layout {
   int32_t num_qsa = kQsaCaches;
   std::vector<std::size_t> gdn_pools, gdn_records;
   std::size_t gdn_control = 0;
-  std::vector<std::size_t> kv, indexer;
+  std::vector<std::size_t> kv, host_kv, indexer;
+  int32_t vram_cap = 0, host_cap = 0;
   std::size_t ple = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
-  std::size_t gdn_pool_bytes = 0, gdn_rec_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
+  std::size_t gdn_pool_bytes = 0, gdn_rec_bytes = 0, kv_bytes = 0, host_kv_bytes = 0, indexer_bytes = 0, kv_host_total = 0;
 };
 
 Layout layout(const StateOptions& o) {
@@ -62,6 +63,7 @@ Layout layout(const StateOptions& o) {
   l.gdn_pools.resize(std::size_t(l.loop_passes));
   l.gdn_records.resize(std::size_t(l.loop_passes));
   l.kv.resize(std::size_t(l.num_qsa));
+  l.host_kv.resize(std::size_t(l.num_qsa));
   l.indexer.resize(std::size_t(l.num_qsa));
 
   std::size_t off = 0;
@@ -72,12 +74,27 @@ Layout layout(const StateOptions& o) {
     l.gdn_records[std::size_t(p)] = off; off = align_up(off + l.gdn_rec_bytes);
   }
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
-  l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap);
+  if (o.kv_on_host) {
+    l.vram_cap = (o.kv_vram_tokens > 0) ? std::min(cap, round_capacity(o.kv_vram_tokens)) : 0;
+    l.host_cap = cap - l.vram_cap;
+  } else {
+    l.vram_cap = cap;
+    l.host_cap = 0;
+  }
+  l.kv_bytes      = l.vram_cap > 0 ? kernels::qsa_kv_layer_bytes(o.kv_format, l.vram_cap) : 0;
+  l.host_kv_bytes = l.host_cap > 0 ? kernels::qsa_kv_layer_bytes(o.kv_format, l.host_cap) : 0;
   l.indexer_bytes = kernels::indexer_state_bytes(cap);
+  std::size_t hoff = 0;
   for (int i = 0; i < l.num_qsa; ++i) {
-    l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
+    if (l.kv_bytes > 0) {
+      l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
+    }
+    if (l.host_kv_bytes > 0) {
+      l.host_kv[std::size_t(i)] = hoff; hoff = align_up(hoff + l.host_kv_bytes);
+    }
     l.indexer[std::size_t(i)] = off; off = align_up(off + l.indexer_bytes);
   }
+  l.kv_host_total = hoff;
   l.ple = off; off = align_up(off + std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2);
   if (o.has_dflash) {
     const std::size_t layer_kv_bytes =
@@ -97,11 +114,14 @@ std::size_t ModelState::device_bytes(const StateOptions& options) { return layou
 std::vector<PositionRegion> ModelState::position_regions(const StateOptions& options) {
   const Layout l = layout(options);
   const int32_t cap = round_capacity(options.max_context);
-  const auto planes = kernels::qsa_kv_planes(options.kv_format, cap);
+  const auto planes = l.vram_cap > 0 ? kernels::qsa_kv_planes(options.kv_format, l.vram_cap)
+                                     : std::array<kernels::QsaKvPlane, 4>{};
   std::vector<PositionRegion> regions;
   for (int i = 0; i < l.num_qsa; ++i) {
-    for (const auto& p : planes)
-      if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
+    if (l.vram_cap > 0) {
+      for (const auto& p : planes)
+        if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(l.vram_cap)});
+    }
     // Block keys: one 128-wide bf16 row per 4 tokens, after the 16-entry raw-key ring + 256 B ring_mrope.
     const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
     regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2 + 256), keys, keys / std::size_t(cap)});
@@ -136,10 +156,29 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   }
   gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base + l.gdn_control);
   num_qsa_caches_ = l.num_qsa;
+  unsigned char* host_kv_base = nullptr;
+  if (l.kv_host_total > 0) {
+    kv_host_region_ = HostRegion(l.kv_host_total);
+    if (!kv_host_region_.register_with_cuda() || kv_host_region_.device_ptr() == nullptr) {
+      throw std::runtime_error("ModelState: failed to register 2 MiB hugepage host KV with CUDA");
+    }
+    kv_host_bytes_ = kv_host_region_.size();
+    host_kv_base = static_cast<unsigned char*>(kv_host_region_.device_ptr());
+  }
   qsa_.resize(std::size_t(l.num_qsa));
   for (int i = 0; i < l.num_qsa; ++i) {
     QsaLayerState& q = qsa_[std::size_t(i)];
-    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_);
+    if (l.vram_cap > 0 && l.host_cap > 0) {
+      q.kv = kernels::qsa_kv_cache_tiered_view(
+          options.kv_format, base + l.kv[std::size_t(i)], l.vram_cap,
+          host_kv_base + l.host_kv[std::size_t(i)], capacity_);
+    } else if (l.host_cap > 0) {
+      q.kv = kernels::qsa_kv_cache_tiered_view(
+          options.kv_format, nullptr, 0,
+          host_kv_base + l.host_kv[std::size_t(i)], capacity_);
+    } else {
+      q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_);
+    }
     auto* ix = base + l.indexer[std::size_t(i)];
     q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
     q.ring_mrope = reinterpret_cast<int32_t*>(ix + align_up(16 * 128 * 2));
@@ -208,6 +247,141 @@ std::vector<ModelState::Region> ModelState::snapshot_regions() const {
     r.push_back({dflash_ring_base_, dflash_ring_bytes_});
   }
   return r;
+}
+
+std::size_t ModelState::non_pos_snapshot_bytes() const {
+  std::size_t total = 0;
+  for (const auto& r : snapshot_regions()) total += align_up(r.bytes);
+  return total;
+}
+
+void ModelState::copy_non_pos_state(void* dst, cudaMemcpyKind kind, cudaStream_t stream) const {
+  auto* out = static_cast<unsigned char*>(dst);
+  for (const auto& r : snapshot_regions()) {
+    CUDA_CHECK(cudaMemcpyAsync(out, r.data, r.bytes, kind, stream));
+    out += align_up(r.bytes);
+  }
+}
+
+void ModelState::restore_non_pos_state(const void* src, cudaMemcpyKind kind, cudaStream_t stream) {
+  const auto* in = static_cast<const unsigned char*>(src);
+  for (const auto& r : snapshot_regions()) {
+    CUDA_CHECK(cudaMemcpyAsync(r.data, in, r.bytes, kind, stream));
+    in += align_up(r.bytes);
+  }
+}
+
+std::size_t ModelState::position_prefix_bytes(int32_t position) const {
+  if (position <= 0) return 0;
+  const int32_t pos = std::min(position, capacity_);
+  const std::size_t pages =
+      static_cast<std::size_t>((pos + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens);
+  const std::size_t aligned_tokens = pages * static_cast<std::size_t>(kernels::kQsaKvPageTokens);
+  std::size_t total = 0;
+  for (const PositionRegion& r : position_regions(options_)) {
+    const std::size_t nb = std::min(r.bytes, aligned_tokens * r.bytes_per_token);
+    total += align_up(nb);
+  }
+  if (kv_host_bytes_ > 0) {
+    const Layout l = layout(options_);
+    if (l.host_cap > 0 && aligned_tokens > static_cast<std::size_t>(l.vram_cap)) {
+      const std::size_t host_tokens = std::min(
+          static_cast<std::size_t>(l.host_cap),
+          aligned_tokens - static_cast<std::size_t>(l.vram_cap));
+      const auto hplanes = kernels::qsa_kv_planes(options_.kv_format, l.host_cap);
+      for (int i = 0; i < l.num_qsa; ++i) {
+        for (const auto& p : hplanes) {
+          if (p.bytes == 0) continue;
+          const std::size_t bpt = p.bytes / static_cast<std::size_t>(l.host_cap);
+          const std::size_t nb  = std::min(p.bytes, host_tokens * bpt);
+          total += align_up(nb);
+        }
+      }
+    }
+  }
+  return total;
+}
+
+void ModelState::copy_position_prefix(int32_t position, void* dst, cudaMemcpyKind kind,
+                                      cudaStream_t stream) const {
+  if (position <= 0) return;
+  const int32_t pos = std::min(position, capacity_);
+  const std::size_t pages =
+      static_cast<std::size_t>((pos + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens);
+  const std::size_t aligned_tokens = pages * static_cast<std::size_t>(kernels::kQsaKvPageTokens);
+  auto* out = static_cast<unsigned char*>(dst);
+  for (const PositionRegion& r : position_regions(options_)) {
+    const std::size_t nb = std::min(r.bytes, aligned_tokens * r.bytes_per_token);
+    if (nb > 0) CUDA_CHECK(cudaMemcpyAsync(out, base_ + r.offset, nb, kind, stream));
+    out += align_up(nb);
+  }
+  if (kv_host_bytes_ > 0) {
+    const Layout l = layout(options_);
+    if (l.host_cap > 0 && aligned_tokens > static_cast<std::size_t>(l.vram_cap)) {
+      const std::size_t host_tokens = std::min(
+          static_cast<std::size_t>(l.host_cap),
+          aligned_tokens - static_cast<std::size_t>(l.vram_cap));
+      const auto hplanes = kernels::qsa_kv_planes(options_.kv_format, l.host_cap);
+      const auto* hbase  = reinterpret_cast<const unsigned char*>(kv_host_region_.data());
+      const cudaMemcpyKind host_kind =
+          (kind == cudaMemcpyDeviceToDevice || kind == cudaMemcpyHostToDevice)
+              ? cudaMemcpyHostToDevice
+              : cudaMemcpyHostToHost;
+      for (int i = 0; i < l.num_qsa; ++i) {
+        for (const auto& p : hplanes) {
+          if (p.bytes == 0) continue;
+          const std::size_t bpt = p.bytes / static_cast<std::size_t>(l.host_cap);
+          const std::size_t nb  = std::min(p.bytes, host_tokens * bpt);
+          if (nb > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(out, hbase + l.host_kv[std::size_t(i)] + p.offset, nb,
+                                       host_kind, stream));
+          }
+          out += align_up(nb);
+        }
+      }
+    }
+  }
+}
+
+void ModelState::restore_position_prefix(int32_t position, const void* src, cudaMemcpyKind kind,
+                                         cudaStream_t stream) {
+  if (position <= 0) return;
+  const int32_t pos = std::min(position, capacity_);
+  const std::size_t pages =
+      static_cast<std::size_t>((pos + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens);
+  const std::size_t aligned_tokens = pages * static_cast<std::size_t>(kernels::kQsaKvPageTokens);
+  const auto* in = static_cast<const unsigned char*>(src);
+  for (const PositionRegion& r : position_regions(options_)) {
+    const std::size_t nb = std::min(r.bytes, aligned_tokens * r.bytes_per_token);
+    if (nb > 0) CUDA_CHECK(cudaMemcpyAsync(base_ + r.offset, in, nb, kind, stream));
+    in += align_up(nb);
+  }
+  if (kv_host_bytes_ > 0) {
+    const Layout l = layout(options_);
+    if (l.host_cap > 0 && aligned_tokens > static_cast<std::size_t>(l.vram_cap)) {
+      const std::size_t host_tokens = std::min(
+          static_cast<std::size_t>(l.host_cap),
+          aligned_tokens - static_cast<std::size_t>(l.vram_cap));
+      const auto hplanes = kernels::qsa_kv_planes(options_.kv_format, l.host_cap);
+      auto* hbase        = reinterpret_cast<unsigned char*>(kv_host_region_.data());
+      const cudaMemcpyKind host_kind =
+          (kind == cudaMemcpyDeviceToDevice || kind == cudaMemcpyDeviceToHost)
+              ? cudaMemcpyDeviceToHost
+              : cudaMemcpyHostToHost;
+      for (int i = 0; i < l.num_qsa; ++i) {
+        for (const auto& p : hplanes) {
+          if (p.bytes == 0) continue;
+          const std::size_t bpt = p.bytes / static_cast<std::size_t>(l.host_cap);
+          const std::size_t nb  = std::min(p.bytes, host_tokens * bpt);
+          if (nb > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(hbase + l.host_kv[std::size_t(i)] + p.offset, in, nb,
+                                       host_kind, stream));
+          }
+          in += align_up(nb);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace qwengine::model

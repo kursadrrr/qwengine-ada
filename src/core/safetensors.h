@@ -130,6 +130,11 @@ public:
     [[nodiscard]] bool contains(std::string_view name) const { return static_cast<bool>(find(name)); }
     [[nodiscard]] std::vector<std::byte> read(std::string_view name) const;
 
+    // Applies tensor overrides from `overlay_path` (single .safetensors, .json index, or
+    // directory containing overlay.safetensors / model.safetensors[.index.json]). Rejects unknown
+    // tensors, dtype/shape mismatches, and routed expert overrides. Returns override count.
+    std::size_t apply_overlay(const std::filesystem::path& overlay_path);
+
 private:
     std::vector<std::unique_ptr<SafetensorsFile>> files_;
     std::map<std::string, SafetensorsRef, std::less<>> index_;

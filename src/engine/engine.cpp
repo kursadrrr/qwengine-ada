@@ -8,11 +8,14 @@
 // (the frontend is immutable).
 #include "qwengine/engine.h"
 
+#include "core/arena.h"
+#include "core/device.h"
 #include "core/model_dims.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
+#include "model/step_kernels.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
 #include "text/prompt_lookup.h"
@@ -33,6 +36,7 @@
 #include <limits>
 #include <mutex>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -94,6 +98,25 @@ std::filesystem::path resolve_tokenizer_dir(const std::filesystem::path& model_d
     return model_dir;
 }
 
+void clamp_media_lcp(std::span<const text::PreparedText::MediaTokenSpan> a,
+                     std::span<const text::PreparedText::MediaTokenSpan> b, std::size_t& lcp) {
+    for (const auto& sa : a) {
+        if (static_cast<std::size_t>(sa.start_token) >= lcp) break;
+        if (static_cast<std::size_t>(sa.end_token) > lcp) {
+            lcp = static_cast<std::size_t>(sa.start_token);
+            break;
+        }
+        const bool matched = std::any_of(b.begin(), b.end(), [&](const auto& sb) {
+            return sb.start_token == sa.start_token && sb.end_token == sa.end_token &&
+                   sb.content_hash == sa.content_hash;
+        });
+        if (!matched) {
+            lcp = static_cast<std::size_t>(sa.start_token);
+            break;
+        }
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -110,6 +133,7 @@ struct RequestState {
     Clock::time_point submitted;
     Clock::time_point deadline = Clock::time_point::max();
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> dequeued{false};
 
     std::mutex mu;
     std::condition_variable cv;
@@ -172,6 +196,11 @@ const PromptPreparationStats& PreparedPrompt::preparation_stats() const noexcept
     return impl_ ? impl_->text.stats : empty;
 }
 
+const std::vector<TokenId>& PreparedPrompt::token_ids() const noexcept {
+    static const std::vector<TokenId> empty{};
+    return impl_ ? impl_->text.token_ids : empty;
+}
+
 PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
 
 // ---------------------------------------------------------------------------------------------
@@ -186,6 +215,13 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     void enqueue(const std::shared_ptr<RequestState>& request);
+    bool expire_if_queued(const std::shared_ptr<RequestState>& request);
+    void run_control(std::function<void()> fn);
+
+    struct ControlEntry {
+        std::function<void()> fn;
+        std::shared_ptr<std::promise<void>> done;
+    };
 
     EngineOptions options;
     text::Frontend frontend;
@@ -193,6 +229,7 @@ public:
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::shared_ptr<RequestState>> queue;
+    std::deque<ControlEntry> control_queue;
     bool stopping  = false;
     bool active    = false;
     bool available = false;
@@ -200,6 +237,7 @@ public:
     RuntimeStats stats;
     LoadSummary load;
     MemorySummary memory;
+    std::uint32_t config_max_position_embeddings = 0;
     std::mt19937_64 seed_rng{std::random_device{}()};
 
 private:
@@ -208,6 +246,18 @@ private:
     void process(RequestState& request);
     void publish_stats();
 
+public:
+    StateSnapshotInfo create_state_snapshot_on_worker(std::optional<text::PreparedText> prompt,
+                                                      std::string snapshot_id,
+                                                      std::optional<std::string> parent_snapshot);
+    std::vector<StateSnapshotInfo> list_state_snapshots_on_worker() const;
+    bool delete_state_snapshot_on_worker(std::string_view snapshot_id);
+    void clear_state_snapshots_on_worker();
+    TokenLogprobsResult compute_token_logprobs_on_worker(std::vector<TokenId> token_ids,
+                                                         std::int32_t start_idx,
+                                                         std::optional<MoeRoutingConfig> moe_routing);
+
+private:
     std::thread worker_;
 
     // Engine-thread state.
@@ -215,6 +265,7 @@ private:
     std::unique_ptr<model::StepRunner> runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
     std::unique_ptr<engine::SessionStore> sessions_;
+    std::unique_ptr<engine::NamedSnapshotStore> named_snapshots_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
     std::vector<text::PreparedText::MediaTokenSpan> seq_media_;
@@ -276,6 +327,31 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
     cv.notify_all();
 }
 
+bool Engine::Impl::expire_if_queued(const std::shared_ptr<RequestState>& request) {
+    std::lock_guard lock(mu);
+    for (auto it = queue.begin(); it != queue.end(); ++it) {
+        if (*it == request) {
+            queue.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void Engine::Impl::run_control(std::function<void()> fn) {
+    auto done = std::make_shared<std::promise<void>>();
+    auto fut  = done->get_future();
+    {
+        std::lock_guard lock(mu);
+        if (!available || stopping) {
+            throw RequestError(RequestErrorKind::Unavailable, "engine is not available");
+        }
+        control_queue.push_back(ControlEntry{std::move(fn), std::move(done)});
+    }
+    cv.notify_all();
+    fut.get();
+}
+
 void Engine::Impl::start_runtime() {
     const auto t0 = Clock::now();
     if (cudaSetDevice(options.device) != cudaSuccess) {
@@ -299,6 +375,7 @@ void Engine::Impl::start_runtime() {
                                  options.speculative.backend == SpeculativeBackend::Mtp);
     model::RuntimeOptions ro;
     ro.model_dir             = options.model_dir;
+    ro.overlay_path          = options.overlay_path;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
     ro.loop_dir              = options.loop_dir;
@@ -319,16 +396,21 @@ void Engine::Impl::start_runtime() {
         break;
     }
     ro.dense_bf16      = options.dense_bf16;
+    ro.dense_bf16_from = options.dense_bf16_from;
+    ro.kv_host         = options.kv_host;
+    ro.kv_vram_tokens  = static_cast<int32_t>(options.kv_vram_tokens);
     ro.mtp             = mtp;
     ro.read_threads    = options.read_threads;
     ro.gpu_moe_layers  = options.gpu_moe_layers;
     ro.expert_cache_mb = options.expert_cache_mb;
     ro.moe_offload     = options.moe_offload;
     ro.cpu_threads     = options.cpu_threads;
+    ro.moe_routing     = options.moe_routing;
 
-    rt_     = std::make_unique<model::ModelRuntime>(ro);
-    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
-                                                  /*logit_diagnostics=*/false, dflash);
+    rt_                 = std::make_unique<model::ModelRuntime>(ro);
+    options.moe_routing = rt_->moe_routing();
+    runner_             = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
+                                                              /*logit_diagnostics=*/false, dflash);
     runner_->warmup_graphs();
     const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
                                   : engine::SpeculationController::kMaxMtpDrafts;
@@ -345,16 +427,19 @@ void Engine::Impl::start_runtime() {
     controller_ = std::make_unique<engine::SpeculationController>(
         to_mode(options.speculative.backend), max_mtp, max_look,
         rt_->weights().has_offloaded_experts());
-    sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
+    sessions_        = std::make_unique<engine::SessionStore>(options.snapshots);
+    named_snapshots_ = std::make_unique<engine::NamedSnapshotStore>();
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
-    load.architecture         = "qwen4_moe";
-    load.model_name           = "Qwen4-35B-A3B";
-    load.model_dir            = options.model_dir;
-    load.load_seconds         = seconds_between(t0, Clock::now());
-    load.bytes_read           = ws.bytes_read;
-    load.host_to_device_bytes = ws.h2d_bytes;
+    load.architecture              = "qwen4_moe";
+    load.model_name                = "Qwen4-35B-A3B";
+    load.model_dir                 = options.model_dir;
+    load.load_seconds              = seconds_between(t0, Clock::now());
+    load.bytes_read                = ws.bytes_read;
+    load.host_to_device_bytes      = ws.h2d_bytes;
+    config_max_position_embeddings = static_cast<std::uint32_t>(
+        std::max<std::int32_t>(0, rt_->config().max_positions));
 
     memory.device               = options.device;
     memory.max_context          = options.max_context;
@@ -387,14 +472,42 @@ void Engine::Impl::run(std::promise<void>* ready) {
 
     for (;;) {
         std::shared_ptr<RequestState> request;
+        ControlEntry control_entry;
         {
             std::unique_lock lock(mu);
-            cv.wait(lock, [this] { return stopping || !queue.empty(); });
+            cv.wait(lock, [this] { return stopping || !control_queue.empty() || !queue.empty(); });
             if (stopping) break;
-            request = std::move(queue.front());
-            queue.pop_front();
-            active  = true;
-            current = request;
+            if (!control_queue.empty()) {
+                control_entry = std::move(control_queue.front());
+                control_queue.pop_front();
+                active = true;
+            } else {
+                request = std::move(queue.front());
+                queue.pop_front();
+                request->dequeued.store(true, std::memory_order_release);
+                active  = true;
+                current = request;
+            }
+        }
+        if (control_entry.done) {
+            std::exception_ptr err;
+            try {
+                if (control_entry.fn) control_entry.fn();
+            } catch (...) {
+                err = std::current_exception();
+            }
+            control_entry.fn = nullptr;
+            publish_stats();
+            {
+                std::lock_guard lock(mu);
+                active = false;
+            }
+            if (err) {
+                control_entry.done->set_exception(std::move(err));
+            } else {
+                control_entry.done->set_value();
+            }
+            continue;
         }
         try {
             process(*request);
@@ -408,15 +521,25 @@ void Engine::Impl::run(std::promise<void>* ready) {
     }
 
     std::deque<std::shared_ptr<RequestState>> abandoned;
+    std::deque<ControlEntry> abandoned_ctrl;
     {
         std::lock_guard lock(mu);
         available = false;
         abandoned.swap(queue);
+        abandoned_ctrl.swap(control_queue);
     }
     for (auto& request : abandoned) {
         request->fail(std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
     }
+    for (auto& entry : abandoned_ctrl) {
+        if (entry.done) {
+            entry.done->set_exception(std::make_exception_ptr(
+                RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
+        }
+    }
+    abandoned_ctrl.clear();
+    named_snapshots_.reset();
     runner_.reset();
     rt_.reset();
 }
@@ -445,7 +568,10 @@ void Engine::Impl::process(RequestState& rq) {
     const auto t_begin = Clock::now();
     GenerationResult result;
     result.prompt                     = rq.summary;
-    result.thinking.configured_budget = rq.options.execution.thinking.budget;
+    result.thinking.configured_budget =
+        rq.options.execution.thinking.disable_thinking_control
+            ? std::nullopt
+            : rq.options.execution.thinking.budget;
     result.speculative.backend        = options.speculative.backend;
     result.timings.prepare_seconds    = rq.preparation.seconds;
 
@@ -482,6 +608,17 @@ void Engine::Impl::process(RequestState& rq) {
         throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what());
     }
 
+    const MoeRoutingConfig target_moe =
+        rq.options.execution.moe_routing.value_or(rt_->options().moe_routing);
+    if (!rt_->moe_routing().equivalent_to(target_moe)) {
+        rt_->set_moe_routing(target_moe);
+        runner_->reset_graphs();
+        sessions_->clear();
+        named_snapshots_->clear();
+        seq_.clear();
+        seq_media_.clear();
+    }
+
     kernels::SamplingConfig sampling;
     sampling.temperature       = rq.sampling.temperature;
     sampling.top_k             = rq.sampling.top_k;
@@ -492,44 +629,83 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.seed              = rq.sampling.seed;
     runner_->set_sampling(sampling);
 
-    // Session reuse (media-aware: never reuse across differing or partial media spans).
-    std::int32_t reused = 0;
+    // Session reuse (named fork_state parent_snapshot OR automatic SessionStore prefix reuse).
+    std::int32_t reused          = 0;
+    bool skip_prefill_from_xlast = false;
     try {
-        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            std::size_t lcp = engine::common_prefix(seq_, prompt);
-            const auto clamp_media = [&](const std::vector<text::PreparedText::MediaTokenSpan>& a,
-                                         const std::vector<text::PreparedText::MediaTokenSpan>& b) {
-                for (const auto& sa : a) {
-                    if (static_cast<std::size_t>(sa.start_token) >= lcp) break;
-                    if (static_cast<std::size_t>(sa.end_token) > lcp) {
-                        lcp = static_cast<std::size_t>(sa.start_token);
-                        break;
-                    }
-                    const bool matched = std::any_of(b.begin(), b.end(), [&](const auto& sb) {
-                        return sb.start_token == sa.start_token && sb.end_token == sa.end_token &&
-                               sb.content_hash == sa.content_hash;
-                    });
-                    if (!matched) {
-                        lcp = static_cast<std::size_t>(sa.start_token);
-                        break;
-                    }
+        if (rq.options.execution.parent_snapshot) {
+            const std::string& pid = *rq.options.execution.parent_snapshot;
+            const auto* entry      = named_snapshots_->find(pid);
+            if (!entry) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "unknown parent_snapshot: " + pid);
+            }
+            if (static_cast<std::size_t>(entry->position) > prompt.size() ||
+                engine::common_prefix(prompt, entry->tokens) <
+                    static_cast<std::size_t>(entry->position)) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "prompt does not start with parent_snapshot '" + pid +
+                                       "' prefix (" + std::to_string(entry->position) + " tokens)");
+            }
+            const std::size_t valid_kv_len = std::min(
+                seq_.size(),
+                static_cast<std::size_t>(std::max<std::int32_t>(0, rt_->position())));
+            const std::span<const std::int32_t> current_kv(seq_.data(), valid_kv_len);
+            std::size_t old_lcp = engine::common_prefix(current_kv, prompt);
+            clamp_media_lcp(seq_media_, rq.prompt.media_spans, old_lcp);
+            clamp_media_lcp(rq.prompt.media_spans, seq_media_, old_lcp);
+            const auto res = named_snapshots_->restore(*rt_, pid, current_kv.first(old_lcp));
+            if (res.kv_intact) {
+                reused                  = res.position;
+                result.state_restore_ms = res.restore_ms;
+                ++local_.snapshot_restores;
+                const std::int32_t keep_sessions =
+                    old_lcp > 0
+                        ? std::min<std::int32_t>(reused, static_cast<std::int32_t>(old_lcp - 1))
+                        : 0;
+                sessions_->drop_above(keep_sessions);
+                rt_->reset_dflash_supplement(
+                    std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
+                if (n == reused && res.has_x_last) {
+                    skip_prefill_from_xlast = true;
+                } else if (n > reused && rt_->options().mtp && res.has_x_last) {
+                    rt_->prefill_mtp_single_from_x_last(reused - 1, prompt[std::size_t(reused)]);
+                } else if (n == reused && !res.has_x_last) {
+                    // Snapshot has no cached x_last: fall back to fresh prefill of prompt.
+                    reused = 0;
+                    rt_->reset_sequence();
+                    sessions_->clear();
                 }
-            };
-            clamp_media(seq_media_, rq.prompt.media_spans);
-            clamp_media(rq.prompt.media_spans, seq_media_);
-            reused = sessions_->restore_best(*rt_, lcp, prompt.size());
-        }
-        if (reused == 0) {
-            rt_->reset_sequence();
-            sessions_->clear();
+                if (reused > 0) {
+                    spdlog::info("restored parent_snapshot '{}' ({} tokens, x_last={}) in {:.2f} ms",
+                                 pid, reused, skip_prefill_from_xlast ? "yes" : "no", res.restore_ms);
+                }
+            } else {
+                rt_->reset_sequence();
+                sessions_->clear();
+            }
         } else {
-            ++local_.snapshot_restores;
-            sessions_->drop_above(reused);
-            rt_->reset_dflash_supplement(
-                std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
-            spdlog::info("reused {} tokens", reused);
+            if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
+                std::size_t lcp = engine::common_prefix(seq_, prompt);
+                clamp_media_lcp(seq_media_, rq.prompt.media_spans, lcp);
+                clamp_media_lcp(rq.prompt.media_spans, seq_media_, lcp);
+                reused = sessions_->restore_best(*rt_, lcp, prompt.size());
+            }
+            if (reused == 0) {
+                rt_->reset_sequence();
+                sessions_->clear();
+            } else {
+                ++local_.snapshot_restores;
+                sessions_->drop_above(reused);
+                rt_->reset_dflash_supplement(
+                    std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
+                spdlog::info("reused {} tokens", reused);
+            }
         }
+    } catch (const RequestError&) {
+        throw;
     } catch (...) {
+        rt_->clear_last_rows();
         seq_.clear();
         seq_media_.clear();
         sessions_->clear();
@@ -649,17 +825,46 @@ void Engine::Impl::process(RequestState& rq) {
             mm_ptr                        = &mm_ctx;
         }
         model::PrefillHooks hooks;
+        const bool allow_reuse =
+            rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse;
+        hooks.fine_snapshots = allow_reuse;
         hooks.after_chunk = [&](std::int32_t position) {
-            if (position < n && position % engine::kSnapshotInterval == 0) {
-                sessions_->take(*rt_);
+            if (allow_reuse && position < n) {
+                const std::int32_t snap_iv = (position <= engine::kFineSnapshotHorizon)
+                    ? engine::kFineSnapshotInterval : engine::kSnapshotInterval;
+                if (position % snap_iv == 0) {
+                    sessions_->take(*rt_);
+                }
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
         try {
-            rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks, std::nullopt, mm_ptr);
+            if (!skip_prefill_from_xlast) {
+                const auto prompt_span = std::span<const std::int32_t>(prompt);
+                // Always take a SessionStore snapshot at prompt_len - 1 (even for prompts < 512
+                // tokens!) so identical GRPO prompts (G=4..8, mean ~432 tokens) and Turn-2
+                // multi-turn repairs achieve ~100% prompt KV+GDN reuse instead of reused=0.
+                if (allow_reuse && n >= 2 && reused < n - 1) {
+                    rt_->prefill(prompt_span.subspan(std::size_t(reused),
+                                                     std::size_t(n - 1 - reused)),
+                                 &hooks, prompt[std::size_t(n - 1)], mm_ptr);
+                    if (sessions_->newest_position() != n - 1) {
+                        sessions_->take(*rt_);  // prompt_len - 1 (exact identical-prompt reuse!)
+                    }
+                    rt_->prefill(prompt_span.subspan(std::size_t(n - 1), 1), &hooks, std::nullopt,
+                                 mm_ptr);
+                } else if (reused < n) {
+                    rt_->prefill(prompt_span.subspan(std::size_t(reused)), &hooks, std::nullopt,
+                                 mm_ptr);
+                }
+                local_.computed_prefill_tokens += std::uint64_t(n - reused);
+                if (allow_reuse && !rt_->options().mtp) {
+                    sessions_->take(*rt_);  // prompt end (multi-turn continuation reuse)
+                }
+            }
         } catch (const PrefillCancelled& cancelled) {
+            rt_->clear_last_rows();
             seq_.resize(std::size_t(cancelled.position) + 1);
             std::erase_if(seq_media_, [&](const auto& sp) {
                 return sp.end_token > cancelled.position;
@@ -673,8 +878,12 @@ void Engine::Impl::process(RequestState& rq) {
             rq.finish(std::move(result));
             return;
         }
-        local_.computed_prefill_tokens += std::uint64_t(n - reused);
-        sessions_->take(*rt_);  // prompt end
+
+        if (rq.options.execution.snapshot_tag || rq.options.execution.fork_from_prefix) {
+            const std::string tag = rq.options.execution.snapshot_tag.value_or(std::string{});
+            const StateSnapshotInfo sinfo = named_snapshots_->save(*rt_, prompt, tag);
+            result.snapshot_id            = sinfo.snapshot_id;
+        }
 
         model::StepResult step         = runner_->first_token(n);
         t_first                        = Clock::now();
@@ -692,7 +901,12 @@ void Engine::Impl::process(RequestState& rq) {
         bool skip_anchor_on_control =
             decision.continuation == text::ContinuationAction::ApplyTargetControl &&
             decision.accepted_tokens == 0;
-        if (!skip_anchor_on_control) { seq_.push_back(anchor); }
+        if (!skip_anchor_on_control) {
+            seq_.push_back(anchor);
+            if (allow_reuse && rt_->options().mtp) {
+                sessions_->take(*rt_);  // prompt end after MTP bridge populated ring[(n-1)%16]
+            }
+        }
 
         const bool lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
                                     options.speculative.backend == SpeculativeBackend::Lookup;
@@ -830,8 +1044,12 @@ void Engine::Impl::process(RequestState& rq) {
         result.timings.decode_seconds          = seconds_between(t_decode, t_end);
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
         local_.decode_seconds += result.timings.decode_seconds;
-        sessions_->take(*rt_);  // generation end
+        if (allow_reuse) {
+            sessions_->take(*rt_);  // generation end
+        }
+        rt_->clear_last_rows();
     } catch (...) {
+        rt_->clear_last_rows();
         seq_.clear();
         seq_media_.clear();
         sessions_->clear();
@@ -851,16 +1069,326 @@ void Engine::Impl::process(RequestState& rq) {
     rq.finish(std::move(result));
 }
 
+StateSnapshotInfo Engine::Impl::create_state_snapshot_on_worker(
+    std::optional<text::PreparedText> prompt_opt, std::string snapshot_id,
+    std::optional<std::string> parent_snapshot) {
+    if (!prompt_opt) {
+        if (parent_snapshot) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "parent_snapshot requires messages or prefix_tokens");
+        }
+        if (rt_->position() <= 0 || static_cast<std::size_t>(rt_->position()) > seq_.size()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "no active sequence state to snapshot (pass messages or prefix_tokens)");
+        }
+        return named_snapshots_->save(*rt_, seq_, std::move(snapshot_id));
+    }
+
+    if (!prompt_opt->media.empty() || !prompt_opt->media_spans.empty()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "named state snapshots do not support multimodal inputs");
+    }
+
+    const MoeRoutingConfig target_moe = [&] {
+        if (parent_snapshot) {
+            if (const auto* entry = named_snapshots_->find(*parent_snapshot)) {
+                return entry->moe_routing;
+            }
+        }
+        return rt_->options().moe_routing;
+    }();
+    if (!rt_->moe_routing().equivalent_to(target_moe)) {
+        rt_->set_moe_routing(target_moe);
+        runner_->reset_graphs();
+        sessions_->clear();
+        named_snapshots_->clear();
+        seq_.clear();
+        seq_media_.clear();
+    }
+
+    const std::vector<std::int32_t>& prompt = prompt_opt->token_ids;
+    const auto n                            = static_cast<std::int32_t>(prompt.size());
+    const std::int32_t capacity             = rt_->options().max_context;
+    if (n == 0) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "snapshot prefix is empty");
+    }
+    if (n >= capacity) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "snapshot prefix of " + std::to_string(n) +
+                               " tokens leaves no room in context " + std::to_string(capacity));
+    }
+
+    const auto t_pre_start = Clock::now();
+    std::int32_t reused    = 0;
+    bool skip_prefill      = false;
+    const bool allow_reuse = prompt_opt->allow_prefix_reuse;
+    try {
+        if (parent_snapshot) {
+            const auto* entry = named_snapshots_->find(*parent_snapshot);
+            if (!entry) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "unknown parent_snapshot: " + *parent_snapshot);
+            }
+            if (static_cast<std::size_t>(entry->position) > prompt.size() ||
+                engine::common_prefix(prompt, entry->tokens) <
+                    static_cast<std::size_t>(entry->position)) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "prefix does not start with parent_snapshot '" +
+                                       *parent_snapshot + "'");
+            }
+            const std::size_t valid_kv_len = std::min(
+                seq_.size(),
+                static_cast<std::size_t>(std::max<std::int32_t>(0, rt_->position())));
+            const std::span<const std::int32_t> current_kv(seq_.data(), valid_kv_len);
+            std::size_t old_lcp = engine::common_prefix(current_kv, prompt);
+            clamp_media_lcp(seq_media_, prompt_opt->media_spans, old_lcp);
+            const auto res =
+                named_snapshots_->restore(*rt_, *parent_snapshot, current_kv.first(old_lcp));
+            if (res.kv_intact) {
+                reused = res.position;
+                ++local_.snapshot_restores;
+                const std::int32_t keep_sessions =
+                    old_lcp > 0
+                        ? std::min<std::int32_t>(reused, static_cast<std::int32_t>(old_lcp - 1))
+                        : 0;
+                sessions_->drop_above(keep_sessions);
+                rt_->reset_dflash_supplement(
+                    std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
+                if (n == reused && res.has_x_last) {
+                    skip_prefill = true;
+                } else if (n > reused && rt_->options().mtp && res.has_x_last) {
+                    rt_->prefill_mtp_single_from_x_last(reused - 1, prompt[std::size_t(reused)]);
+                } else if (n == reused && !res.has_x_last) {
+                    reused = 0;
+                    rt_->reset_sequence();
+                    sessions_->clear();
+                }
+            } else {
+                rt_->reset_sequence();
+                sessions_->clear();
+            }
+        } else {
+            if (allow_reuse) {
+                std::size_t lcp = engine::common_prefix(seq_, prompt);
+                clamp_media_lcp(seq_media_, prompt_opt->media_spans, lcp);
+                reused = sessions_->restore_best(*rt_, lcp, prompt.size());
+            }
+            if (reused == 0) {
+                rt_->reset_sequence();
+                sessions_->clear();
+            } else {
+                ++local_.snapshot_restores;
+                sessions_->drop_above(reused);
+                rt_->reset_dflash_supplement(
+                    std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
+            }
+        }
+    } catch (const RequestError&) {
+        throw;
+    } catch (...) {
+        rt_->clear_last_rows();
+        seq_.clear();
+        seq_media_.clear();
+        sessions_->clear();
+        throw;
+    }
+    seq_.assign(prompt.begin(), prompt.end());
+    seq_media_ = prompt_opt->media_spans;
+
+    StateSnapshotInfo info;
+    double prefill_ms = 0.0;
+    try {
+        if (!skip_prefill) {
+            model::PrefillHooks hooks;
+            hooks.fine_snapshots = allow_reuse;
+            if (allow_reuse) {
+                hooks.after_chunk = [&](std::int32_t position) {
+                    if (position < n) {
+                        const std::int32_t snap_iv = (position <= engine::kFineSnapshotHorizon)
+                                                         ? engine::kFineSnapshotInterval
+                                                         : engine::kSnapshotInterval;
+                        if (position % snap_iv == 0) sessions_->take(*rt_);
+                    }
+                };
+            }
+            const auto prompt_span = std::span<const std::int32_t>(prompt);
+            if (allow_reuse && n >= 2 && reused < n - 1) {
+                rt_->prefill(prompt_span.subspan(std::size_t(reused),
+                                                 std::size_t(n - 1 - reused)),
+                             &hooks, prompt[std::size_t(n - 1)], nullptr);
+                if (sessions_->newest_position() != n - 1) sessions_->take(*rt_);
+                rt_->prefill(prompt_span.subspan(std::size_t(n - 1), 1), &hooks, std::nullopt,
+                             nullptr);
+            } else if (reused < n) {
+                rt_->prefill(prompt_span.subspan(std::size_t(reused)), &hooks, std::nullopt,
+                             nullptr);
+            }
+            local_.computed_prefill_tokens += std::uint64_t(n - reused);
+            if (allow_reuse && !rt_->options().mtp) {
+                sessions_->take(*rt_);
+            }
+        }
+        prefill_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - t_pre_start).count();
+        info = named_snapshots_->save(*rt_, seq_, std::move(snapshot_id));
+    } catch (...) {
+        rt_->clear_last_rows();
+        seq_.clear();
+        seq_media_.clear();
+        sessions_->clear();
+        throw;
+    }
+    info.reused_tokens     = static_cast<std::uint32_t>(reused);
+    info.prefilled_tokens  = static_cast<std::uint32_t>(n - reused);
+    info.prefill_ms        = prefill_ms;
+    return info;
+}
+
+std::vector<StateSnapshotInfo> Engine::Impl::list_state_snapshots_on_worker() const {
+    return named_snapshots_->list();
+}
+
+bool Engine::Impl::delete_state_snapshot_on_worker(std::string_view snapshot_id) {
+    return named_snapshots_->erase(snapshot_id);
+}
+
+void Engine::Impl::clear_state_snapshots_on_worker() { named_snapshots_->clear(); }
+
+TokenLogprobsResult Engine::Impl::compute_token_logprobs_on_worker(
+    std::vector<TokenId> token_ids, std::int32_t start_idx,
+    std::optional<MoeRoutingConfig> moe_routing) {
+    const auto t0 = Clock::now();
+    if (token_ids.size() < 2) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "token_logprobs requires at least 2 token_ids");
+    }
+    if (token_ids.size() > static_cast<std::size_t>(rt_->options().max_context)) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "token_ids exceeds max_context");
+    }
+    const auto n = static_cast<std::int32_t>(token_ids.size());
+    if (start_idx < 1 || start_idx >= n) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "start_idx must be in [1, len(token_ids) - 1]");
+    }
+    for (const TokenId id : token_ids) {
+        if (id < 0 || id >= dims::kVocab) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "token_ids element out of vocabulary range");
+        }
+    }
+
+    const MoeRoutingConfig target_moe = moe_routing.value_or(rt_->options().moe_routing);
+    if (!rt_->moe_routing().equivalent_to(target_moe)) {
+        rt_->set_moe_routing(target_moe);
+        runner_->reset_graphs();
+        sessions_->clear();
+        named_snapshots_->clear();
+        seq_.clear();
+        seq_media_.clear();
+    }
+
+    std::int32_t reused           = 0;
+    const std::int32_t num_scored = n - start_idx;
+    std::vector<float> out_lp(std::size_t(num_scored), 0.0f);
+    try {
+        // Reuse prefix up to start_idx - 1 (since we need logits starting at position start_idx - 1).
+        std::size_t lcp = engine::common_prefix(seq_, token_ids);
+        clamp_media_lcp(seq_media_, {}, lcp);
+        reused = sessions_->restore_best(*rt_, lcp, static_cast<std::size_t>(start_idx));
+        if (reused == 0) {
+            rt_->reset_sequence();
+            sessions_->clear();
+        } else {
+            ++local_.snapshot_restores;
+            sessions_->drop_above(reused);
+            rt_->reset_dflash_supplement(
+                std::span<const std::int32_t>(token_ids).subspan(0, std::size_t(reused)));
+        }
+        seq_.assign(token_ids.begin(), token_ids.end());
+        seq_media_.clear();
+
+        const std::int32_t prefix_end = start_idx - 1;
+        const auto tok_span           = std::span<const std::int32_t>(token_ids);
+        if (reused < prefix_end) {
+            model::PrefillHooks pre_hooks;
+            pre_hooks.fine_snapshots = true;
+            pre_hooks.after_chunk = [&](std::int32_t pos) {
+                if (pos < prefix_end) {
+                    const std::int32_t iv = (pos <= engine::kFineSnapshotHorizon)
+                                                ? engine::kFineSnapshotInterval
+                                                : engine::kSnapshotInterval;
+                    if (pos % iv == 0) sessions_->take(*rt_);
+                }
+            };
+            rt_->prefill(tok_span.subspan(std::size_t(reused), std::size_t(prefix_end - reused)),
+                         &pre_hooks, token_ids[std::size_t(prefix_end)], nullptr);
+            if (sessions_->newest_position() != prefix_end) {
+                sessions_->take(*rt_);  // prompt-end-1 reuse for GRPO G=8 rollouts!
+            }
+        }
+
+        const std::int32_t max_rows = rt_->options().logit_rows;
+        DeviceBuffer d_ref(sizeof(int32_t) * std::size_t(max_rows));
+        DeviceBuffer d_lp(sizeof(float) * std::size_t(max_rows));
+        DeviceBuffer d_arg(sizeof(int32_t) * std::size_t(max_rows));
+        const std::size_t max_rows_sz = static_cast<std::size_t>(max_rows);
+        std::vector<int32_t> h_ref(max_rows_sz);
+
+        model::PrefillHooks score_hooks;
+        score_hooks.on_logits = [&](int32_t pos0, int32_t rows, const float* logits) {
+            for (int32_t r = 0; r < rows; ++r) {
+                h_ref[std::size_t(r)] = token_ids[std::size_t(pos0 + r + 1)];
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_ref.p, h_ref.data(), sizeof(int32_t) * std::size_t(rows),
+                                       cudaMemcpyHostToDevice, rt_->stream()));
+            model::step_log_softmax_gather(logits, rows, dims::kVocab,
+                                           static_cast<const int32_t*>(d_ref.p), 1,
+                                           static_cast<float*>(d_lp.p),
+                                           static_cast<int32_t*>(d_arg.p), rt_->stream());
+            CUDA_CHECK(cudaMemcpyAsync(out_lp.data() + std::size_t(pos0 - prefix_end), d_lp.p,
+                                       sizeof(float) * std::size_t(rows), cudaMemcpyDeviceToHost,
+                                       rt_->stream()));
+            CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+        };
+        // Prefill positions [start_idx - 1, n - 1) -> produces logits for predicting token_ids[start_idx .. n - 1].
+        rt_->prefill(tok_span.subspan(std::size_t(prefix_end), std::size_t(num_scored)),
+                     &score_hooks, token_ids[std::size_t(n - 1)], nullptr);
+        local_.computed_prefill_tokens += std::uint64_t((n - 1) - reused);
+        rt_->clear_last_rows();
+    } catch (...) {
+        rt_->clear_last_rows();
+        seq_.clear();
+        seq_media_.clear();
+        sessions_->clear();
+        throw;
+    }
+
+    TokenLogprobsResult res;
+    res.token_ids     = std::move(token_ids);
+    res.logprobs      = std::move(out_lp);
+    res.start_idx     = start_idx;
+    res.reused_tokens = static_cast<std::uint32_t>(reused);
+    res.elapsed_ms    = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return res;
+}
+
 // ---------------------------------------------------------------------------------------------
 // GenerationHandle
 
 class GenerationHandle::Impl {
 public:
-    Impl(std::shared_ptr<const void> engine_impl, std::shared_ptr<RequestState> request_state)
-        : engine(std::move(engine_impl)), state(std::move(request_state)) {}
+    Impl(std::shared_ptr<const void> engine_impl, std::shared_ptr<RequestState> request_state,
+         std::function<bool()> expire_queued = {})
+        : engine(std::move(engine_impl)),
+          state(std::move(request_state)),
+          expire_if_queued(std::move(expire_queued)) {}
 
     ~Impl() {
-        if (!consumed) state->cancelled.store(true);
+        if (!consumed) {
+            state->cancelled.store(true);
+            if (expire_if_queued) (void)expire_if_queued();
+        }
     }
 
     Impl(const Impl&)            = delete;
@@ -868,6 +1396,7 @@ public:
 
     std::shared_ptr<const void> engine;
     std::shared_ptr<RequestState> state;
+    std::function<bool()> expire_if_queued;
     bool consumed = false;
 };
 
@@ -915,9 +1444,20 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
                 lock.lock();
             }
             if (st.done) break;
-            st.cv.wait_for(lock, std::chrono::milliseconds(20));
+            const auto poll_until = Clock::now() + std::chrono::milliseconds(20);
+            const bool queued     = !st.dequeued.load(std::memory_order_acquire);
+            const auto wake_at =
+                (queued && st.deadline < poll_until) ? st.deadline : poll_until;
+            st.cv.wait_until(lock, wake_at, [&] { return st.done || !st.events.empty(); });
             if (!st.done && st.events.empty()) {
+                const bool expired = !st.dequeued.load(std::memory_order_acquire) &&
+                                     st.deadline != Clock::time_point::max() &&
+                                     Clock::now() >= st.deadline;
                 lock.unlock();
+                if (expired && impl_->expire_if_queued && impl_->expire_if_queued()) {
+                    throw RequestError(RequestErrorKind::QueueTimeout,
+                                       "inference request expired while waiting in the queue");
+                }
                 if (cancellation.requested()) st.cancelled.store(true);
                 lock.lock();
             }
@@ -994,11 +1534,15 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     state->options  = std::move(options);
     prompt.impl_.reset();
 
+    std::function<bool()> expire_queued;
     if (state->options.execution.requested_output_tokens == 0) {
         GenerationResult result;
         result.prompt                     = state->summary;
         result.finish_reason              = FinishReason::OutputLimit;
-        result.thinking.configured_budget = state->options.execution.thinking.budget;
+        result.thinking.configured_budget =
+            state->options.execution.thinking.disable_thinking_control
+                ? std::nullopt
+                : state->options.execution.thinking.budget;
         result.timings.prepare_seconds    = state->preparation.seconds;
         result.timings.total_seconds      = state->preparation.seconds;
         if (state->streaming()) {
@@ -1008,10 +1552,21 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             state->push(std::move(start));
         }
         state->finish(std::move(result));
-    } else {
-        impl_->enqueue(state);
+        return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
+            impl_, std::move(state), std::move(expire_queued)));
     }
-    return GenerationHandle(std::make_unique<GenerationHandle::Impl>(impl_, std::move(state)));
+    std::weak_ptr<Engine::Impl> weak_impl  = impl_;
+    std::weak_ptr<RequestState> weak_state = state;
+    expire_queued = [weak_impl = std::move(weak_impl),
+                     weak_state = std::move(weak_state)]() {
+        auto eng = weak_impl.lock();
+        auto req = weak_state.lock();
+        return eng && req && eng->expire_if_queued(req);
+    };
+    auto handle_impl = std::make_unique<GenerationHandle::Impl>(
+        impl_, state, std::move(expire_queued));
+    impl_->enqueue(std::move(state));
+    return GenerationHandle(std::move(handle_impl));
 }
 
 GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options, OutputSink* sink,
@@ -1022,7 +1577,56 @@ GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options,
     return handle.wait(sink, cancellation);
 }
 
+StateSnapshotInfo Engine::create_state_snapshot(std::optional<PreparedPrompt> prompt,
+                                                std::string snapshot_id,
+                                                std::optional<std::string> parent_snapshot) {
+    std::optional<text::PreparedText> text_opt;
+    if (prompt) {
+        if (!*prompt) throw std::invalid_argument("prepared prompt is empty");
+        text_opt = std::move(prompt->impl_->text);
+        prompt->impl_.reset();
+    }
+    StateSnapshotInfo info;
+    impl_->run_control([&] {
+        info = impl_->create_state_snapshot_on_worker(std::move(text_opt), std::move(snapshot_id),
+                                                      std::move(parent_snapshot));
+    });
+    return info;
+}
+
+std::vector<StateSnapshotInfo> Engine::list_state_snapshots() const {
+    std::vector<StateSnapshotInfo> out;
+    impl_->run_control([&] { out = impl_->list_state_snapshots_on_worker(); });
+    return out;
+}
+
+bool Engine::delete_state_snapshot(std::string_view snapshot_id) {
+    bool erased = false;
+    impl_->run_control([&] { erased = impl_->delete_state_snapshot_on_worker(snapshot_id); });
+    return erased;
+}
+
+void Engine::clear_state_snapshots() {
+    impl_->run_control([&] { impl_->clear_state_snapshots_on_worker(); });
+}
+
+TokenLogprobsResult Engine::compute_token_logprobs(std::vector<TokenId> token_ids,
+                                                   std::int32_t start_idx,
+                                                   std::optional<MoeRoutingConfig> moe_routing) {
+    TokenLogprobsResult out;
+    impl_->run_control([&] {
+        out = impl_->compute_token_logprobs_on_worker(std::move(token_ids), start_idx,
+                                                      std::move(moe_routing));
+    });
+    return out;
+}
+
 const EngineOptions& Engine::options() const { return impl_->options; }
+
+std::uint32_t Engine::config_max_position_embeddings() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->config_max_position_embeddings;
+}
 
 LoadSummary Engine::load_summary() const {
     std::lock_guard lock(impl_->mu);

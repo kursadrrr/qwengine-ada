@@ -79,4 +79,46 @@ __device__ __forceinline__ __half2 half2_from_bits(std::uint32_t bits) {
     return load_vec<__half2>(&bits);
 }
 
+// Fast exact packed E4M3x2 -> BF16x2 bit conversion for pre-Ada architectures (sm_80) without
+// hardware cvt.rn.f16x2.e4m3x2: branchless SIMD integer + __byte_perm LUTs matching IEEE/CUDA E4M3
+// bit-for-bit across all 65,536 byte pairs.
+__device__ __forceinline__ std::uint32_t e4m3x2_to_bf16x2_bits_alu(std::uint32_t packed) {
+    const std::uint32_t t    = __byte_perm(packed, 0u, 0x4140u);
+    const std::uint32_t sgn  = (t & 0x00800080u) << 8;
+    const std::uint32_t mags = t & 0x007f007fu;
+    const std::uint32_t norms = (mags << 4) + 0x3c003c00u;
+    const std::uint32_t sub_sel = (mags & 7u) | (((mags >> 16) & 7u) << 8);
+    const std::uint32_t sub_hi  = __byte_perm(0x3b3b3b00u, 0x3c3c3c3cu, sub_sel);
+    const std::uint32_t sub_lo  = __byte_perm(0xc0800000u, 0x60402000u, sub_sel);
+    const std::uint32_t subs    = __byte_perm(sub_lo, sub_hi, 0x6240u);
+    const std::uint32_t ge8     = (mags + 0x00780078u) & 0x00800080u;
+    const std::uint32_t mask    = (ge8 << 9) - (ge8 >> 7);
+    const std::uint32_t nan_b   = (mags + 0x00010001u) & 0x00800080u;
+    const std::uint32_t nan_m   = (nan_b << 9) - (nan_b >> 7);
+    std::uint32_t val           = (norms & mask) | (subs & ~mask);
+    val                         = (val & ~nan_m) | (0x7fc07fc0u & nan_m);
+    return val | sgn;
+}
+
+__device__ __forceinline__ std::uint32_t e4m3x2_to_f16x2_bits_alu(std::uint32_t packed) {
+    const std::uint32_t t       = __byte_perm(packed, 0u, 0x4140u);
+    const std::uint32_t sgn     = (t & 0x00800080u) << 8;
+    const std::uint32_t mags    = t & 0x007f007fu;
+    const std::uint32_t norms   = (mags << 7) + 0x20002000u;
+    const std::uint32_t sub_sel = (mags & 7u) | (((mags >> 16) & 7u) << 8);
+    const std::uint32_t sub_hi  = __byte_perm(0x1e1c1800u, 0x23222120u, sub_sel);
+    const std::uint32_t subs    = __byte_perm(0u, sub_hi, 0x6040u);
+    const std::uint32_t ge8     = (mags + 0x00780078u) & 0x00800080u;
+    const std::uint32_t mask    = (ge8 << 9) - (ge8 >> 7);
+    const std::uint32_t nan_b   = (mags + 0x00010001u) & 0x00800080u;
+    const std::uint32_t nan_m   = (nan_b << 9) - (nan_b >> 7);
+    std::uint32_t val           = (norms & mask) | (subs & ~mask);
+    val                         = (val & ~nan_m) | (0x7e007e00u & nan_m);
+    return val | sgn;
+}
+
+__device__ __forceinline__ float2 e4m3x2_to_float2_alu(std::uint16_t storage) {
+    return bf16x2_bits_to_float2(e4m3x2_to_bf16x2_bits_alu(storage));
+}
+
 } // namespace qwengine::kernels

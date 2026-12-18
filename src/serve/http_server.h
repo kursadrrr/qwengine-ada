@@ -59,6 +59,11 @@ private:
     void register_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_responses(const httplib::Request& req, httplib::Response& res);
+    void handle_state_snapshot(const httplib::Request& req, httplib::Response& res);
+    void handle_state_snapshots_list(const httplib::Request& req, httplib::Response& res);
+    void handle_state_snapshot_delete(const httplib::Request& req, httplib::Response& res);
+    void handle_state_clear(const httplib::Request& req, httplib::Response& res);
+    void handle_token_logprobs(const httplib::Request& req, httplib::Response& res);
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
     void run_stats_reporter();

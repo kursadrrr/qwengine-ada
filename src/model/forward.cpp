@@ -85,7 +85,7 @@ void Forward::join_aux(cudaStream_t s) {
 void Forward::dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (ctx_.dense_bf16) {
+    if (w.bf16 != nullptr) {
         k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
         const k::Fp8LinearPath path = w.n == dims::kVocab ? k::Fp8LinearPath::Auto : ctx_.fp8_path;
@@ -111,7 +111,12 @@ void Forward::embed(const StepIo& io, cudaStream_t s) {
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
                        const __nv_bfloat16* inject, const Fp8Weight& down, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= k::kGrNormDownMaxTokens) {
+#if defined(QWENGINE_TARGET_SM_80)
+    constexpr int32_t kFusedGrMaxT = 2;
+#else
+    constexpr int32_t kFusedGrMaxT = k::kGrNormDownMaxTokens;
+#endif
+    if (down.bf16 == nullptr && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= kFusedGrMaxT) {
         k::gr_norm_down(X, T, hc_norm, inject, down.codes, down.scales, ws.Xn,
                         inject ? ws.inj : nullptr, ws.r, s);
         return;
@@ -140,8 +145,15 @@ void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cud
 
 void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s) {
     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("draft_head: too many rows");
-    if (!ctx_.weights->draft_head().codes) throw std::logic_error("draft_head: no draft vocabulary");
-    dense(mix, rows, ctx_.weights->draft_head(), k::linear_store_f32(logits), s);
+    const Fp8Weight& dh = ctx_.weights->draft_head();
+    if (!dh.codes && !dh.bf16) throw std::logic_error("draft_head: no draft vocabulary");
+    if (dh.bf16 != nullptr) {
+        dense(mix, rows, dh, k::linear_store_f32(logits), s);
+    } else {
+        Workspace& ws = *ctx_.ws;
+        k::linear_fp8(mix, rows, fp8(dh), k::linear_store_f32(logits), ws.linear_ws,
+                      ws.linear_ws_bytes, s, k::Fp8LinearPath::Auto);
+    }
 }
 
 void Forward::ple(const StepIo& io, cudaStream_t s) {
@@ -175,7 +187,7 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     const GdnWeights& w = ctx_.weights->layer(l).gdn;
     const int32_t gi    = dims::gdn_index(l);
     const int32_t T     = io.T;
-    const cudaStream_t aux = fork_aux(io, s);
+    const cudaStream_t aux = (w.qkvz.bf16 != nullptr) ? nullptr : fork_aux(io, s);
     if (aux) {
         dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), aux);
         k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, aux);
@@ -238,7 +250,7 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     const int32_t max_blocks = io.pass == Pass::Prefill
                                    ? std::max<int32_t>(1, (io.last_position + 1) / 4)
                                    : ctx_.state->max_blocks();
-    const cudaStream_t aux = fork_aux(io, s);
+    const cudaStream_t aux = (w.qkv.bf16 != nullptr) ? nullptr : fork_aux(io, s);
     if (aux) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
@@ -304,6 +316,9 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         target_X = ws.X_mtp;
     }
     dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
+    // MTP draft layer uses the checkpoint's native fixed top_k (config.num_experts_per_tok)
+    // without entropy gating; main layers use configurable/adaptive ctx_.moe_routing.
+    const k::MoeRoutingParams routing = mtp ? ctx_.mtp_moe_routing : ctx_.moe_routing;
     if (io.pass == Pass::Prefill) {
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
         if (proj_in_hook_ && !mtp) {
@@ -314,7 +329,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows), s);
         if (on_gpu) {
             k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj,
-                           target_X, ws.moe_prefill, s);
+                           target_X, ws.moe_prefill, s, routing);
         } else {
             if (!ctx_.offload) {
                 throw std::logic_error("Forward::moe: offloaded layer without ExpertOffloadManager");
@@ -328,9 +343,10 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
             }
             ctx_.offload->run_prefill(layer_slot, ws.mix, ws.router, dims::kRouterRows, T,
                                       host_exp, exp, ws.y_shared, ws.inj, target_X, ws.moe_prefill,
-                                      ws.moe_decode, next_slot, next_base, s);
+                                      ws.moe_decode, next_slot, next_base, s, routing);
         }
     } else {
+        k::require_moe_decode_workspace(ws.moe_decode, routing);
         const cudaStream_t aux    = fork_aux(io, s);
         const cudaStream_t shared = aux ? aux : s;
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
@@ -338,12 +354,14 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows),
               shared);
         k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts,
-                            s);
+                            s, routing);
         if (on_gpu) {
-            k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s);
+            k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s,
+                             routing);
             if (aux) join_aux(s);
             k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
-                                       exp, ws.y_shared, ws.inj, target_X, /*pdl=*/!ablate_mlp, s);
+                                       exp, ws.y_shared, ws.inj, target_X, /*pdl=*/!ablate_mlp, s,
+                                       routing);
         } else {
             if (!ctx_.offload) {
                 throw std::logic_error("Forward::moe: offloaded layer without ExpertOffloadManager");
@@ -353,7 +371,8 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                                      ws.moe_decode.act, host_exp, ws.y_shared, ws.inj, target_X, s,
                                      [&] {
                                          if (aux) join_aux(s);
-                                     });
+                                     },
+                                     false, routing);
         }
     }
     if (ablate_mlp) {
@@ -421,17 +440,21 @@ void Forward::layer_offload_pre(int32_t l, const StepIo& io, cudaStream_t s, boo
     dense(ws.shared_h, T, L.moe.shared_down,
           k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows),
           shared);
-    k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
-    ctx_.offload->enqueue_pack_decode_inputs(ws.mix, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
+    k::require_moe_decode_workspace(ws.moe_decode, ctx_.moe_routing);
+    k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s,
+                        ctx_.moe_routing);
+    ctx_.offload->enqueue_pack_decode_inputs(ws.mix, T, ws.moe_decode.idx, ws.moe_decode.wts, s,
+                                             ctx_.moe_routing.max_k());
     if (aux) join_aux(s);
 }
 
 void Forward::layer_offload_post(int32_t l, const StepIo& io, cudaStream_t s) {
     Workspace& ws         = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
+    k::require_moe_decode_workspace(ws.moe_decode, ctx_.moe_routing);
     ctx_.offload->run_decode(l, ws.mix, io.T, ws.moe_decode.idx, ws.moe_decode.wts,
                              ws.moe_decode.act, L.host_experts, ws.y_shared, ws.inj, ws.X, s, {},
-                             /*inputs_prepacked=*/true);
+                             /*inputs_prepacked=*/true, ctx_.moe_routing);
 }
 
 void Forward::apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s) {
@@ -720,7 +743,8 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     }
 
     // ws.dflash_n[0..6] now holds the 7 final normalized mask hidden states.
-    const bool use_short = use_draft_head && ctx_.weights->draft_head().codes != nullptr;
+    const bool use_short = use_draft_head && (ctx_.weights->draft_head().codes != nullptr ||
+                                              ctx_.weights->draft_head().bf16 != nullptr);
     const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
@@ -728,7 +752,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     fake_io.pass           = Pass::Decode;
     const cudaStream_t aux = fork_aux(fake_io, s);
     auto launch_supp       = [&](cudaStream_t st_s) {
-        if (ctx_.dense_bf16 && ctx_.weights->lm_head().bf16) {
+        if (ctx_.weights->lm_head().bf16 != nullptr) {
             k::dflash_score_supplement_bf16(ws.dflash_n, S, ctx_.weights->lm_head().bf16,
                                             ws.dflash_supp_ids, ws.dflash_supp_count,
                                             ws.dflash_supp_logits, st_s);

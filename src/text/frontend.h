@@ -19,10 +19,8 @@ namespace qwengine::text {
 class Tokenizer;
 struct ToolCallOutputContract;
 
-// "\n\n Considering the limited time ...\n</think>\n\n": forced close for thinking budgets.
-inline constexpr std::string_view kThinkingControl =
-    "\n\n Considering the limited time by the user, I have to give the solution based on the "
-    "thinking directly now.\n</think>\n\n";
+// Clean canonical Qwen4 reasoning close token (no OOD trailing newlines or injected prose).
+inline constexpr std::string_view kThinkingControl = "</think>";
 
 struct FrontendOptions {
     // Empty selects <tokenizer_dir>/chat_template.jinja.

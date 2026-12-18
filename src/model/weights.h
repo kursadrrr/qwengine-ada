@@ -124,6 +124,8 @@ struct EmbeddingTable {
 
 struct WeightsOptions {
     bool dense_bf16                  = false;
+    int dense_bf16_from              = 999;
+    bool keep_lm_head_fp8            = true;
     bool load_mtp_experts            = true;
     int read_threads                 = 8;
     // Hybrid VRAM/RAM expert placement (for <= 16 GiB GPUs such as RTX 4070 Ti Super):

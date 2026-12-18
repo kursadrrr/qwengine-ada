@@ -37,10 +37,14 @@ namespace qwengine::model {
 
 struct RuntimeOptions {
     std::filesystem::path model_dir;
+    std::filesystem::path overlay_path;
     int32_t max_context              = 131072;
     int32_t prefill_chunk            = 4096;
     kernels::QsaKvFormat kv          = kernels::QsaKvFormat::K8V8;
+    bool kv_host                     = false;
+    int32_t kv_vram_tokens           = 0;
     bool dense_bf16                  = false;
+    int32_t dense_bf16_from          = 999;
     kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
     bool mtp                         = true;
     std::filesystem::path dflash_dir;
@@ -56,6 +60,7 @@ struct RuntimeOptions {
     int32_t expert_cache_mb          = -1;
     MoeOffloadMode moe_offload       = MoeOffloadMode::Auto;
     int32_t cpu_threads              = 0;
+    MoeRoutingConfig moe_routing{};
     // Set by diagnostic ablation tools to keep X_mtp scratch even when MTP is disabled.
     bool reserve_ablation_ws         = false;
 };
@@ -72,6 +77,7 @@ struct PrefillHooks {
     // Optional early stop layer (inclusive, e.g. 11 to capture post-Prelude loop anchors without
     // running layers 12..39, logits, MTP, or DFlash2). -1 disables early stop.
     int32_t stop_after_layer = -1;
+    bool fine_snapshots      = false;
 };
 
 // Optional multimodal prefill side-channel (3D MRoPE coordinates + pre-encoded BF16 visual embeddings).
@@ -95,6 +101,8 @@ public:
     ModelRuntime& operator=(const ModelRuntime&) = delete;
 
     [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
+    [[nodiscard]] const MoeRoutingConfig& moe_routing() const noexcept { return moe_routing_; }
+    void set_moe_routing(const MoeRoutingConfig& cfg);
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] ModelWeights& mutable_weights() noexcept { return weights_; }
@@ -144,6 +152,7 @@ public:
                  std::optional<int32_t> next_token = std::nullopt,
                  const PrefillMultimodal* mm       = nullptr);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
+    void clear_last_rows() noexcept { last_rows_ = 0; }
 
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();
@@ -162,6 +171,21 @@ public:
     void restore_from(const void* host, int32_t position, const io::NgramHistory& history,
                       int32_t rope_delta = 0);
 
+    // Fast GPU-resident non-position state snapshot/restore (~0.08 ms D2D on A100) plus optional
+    // final-hidden-state (32 KiB) and QSA KV prefix helpers for zero-prefill fork_state().
+    void snapshot_to_device(void* dev) const;
+    void restore_from_device(const void* dev, int32_t position, const io::NgramHistory& history,
+                             int32_t rope_delta = 0);
+    [[nodiscard]] static constexpr std::size_t last_hidden_bytes() noexcept {
+        return sizeof(float) * std::size_t(dims::kStreamHidden);
+    }
+    [[nodiscard]] bool save_last_hidden_to(void* dst, bool dst_on_device) const;
+    void restore_last_hidden_from(const void* src, bool src_on_device);
+    [[nodiscard]] std::size_t position_prefix_bytes(int32_t position) const;
+    void snapshot_position_prefix_to(void* dst, int32_t position, bool dst_on_device) const;
+    void restore_position_prefix_from(const void* src, int32_t position, bool src_on_device);
+    void prefill_mtp_single_from_x_last(int32_t pos, int32_t next_token);
+
     [[nodiscard]] std::string summary() const;
 
 private:
@@ -169,6 +193,7 @@ private:
                        const PrefillHooks* hooks, const PrefillMultimodal* mm);
 
     RuntimeOptions options_;
+    MoeRoutingConfig moe_routing_{};
     ModelConfig config_;
     cudaStream_t stream_     = nullptr;
     cudaStream_t bg_stream_  = nullptr;  // lowest priority; verify GDN/PLE folds

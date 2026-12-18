@@ -131,7 +131,8 @@ public:
     // buffer (graph-capturable so per-layer offload CUDA graphs eliminate 3 separate D2H DMAs).
     void enqueue_pack_decode_inputs(const __nv_bfloat16* x_dev, std::int32_t M,
                                     const std::int32_t* idx_dev, const float* wts_dev,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream,
+                                    std::int32_t max_k = dims::kTopK);
 
     // Runs decode/verify (1 <= M <= 8) for an offloaded MoE layer.
     // `layer_slot` is 0..39 for main layers or 40 for MTP.
@@ -143,7 +144,8 @@ public:
                     std::int32_t* idx_dev, float* wts_dev, __nv_bfloat16* act_dev,
                     const kernels::Nvfp4Experts& host_exp, float* y_shared_dev,
                     const float* inj_dev, float* X_dev, cudaStream_t stream,
-                    const std::function<void()>& join_aux = {}, bool inputs_prepacked = false);
+                    const std::function<void()>& join_aux = {}, bool inputs_prepacked = false,
+                    kernels::MoeRoutingParams routing = {});
 
     // Runs prefill (any T >= 1) for an offloaded MoE layer.
     // For T <= 8, routes through the decode/cache path to keep the hot LRU cache warm.
@@ -156,12 +158,13 @@ public:
                      const kernels::MoePrefillWorkspace& prefill_ws,
                      const kernels::MoeDecodeWorkspace& decode_ws,
                      std::int32_t next_layer_slot, const std::uint8_t* next_host_base,
-                     cudaStream_t stream);
+                     cudaStream_t stream, kernels::MoeRoutingParams routing = {});
 
 private:
     struct CacheSlotMeta {
         std::int16_t layer  = -1;
         std::int16_t expert = -1;
+        std::uint32_t hits  = 0;
         std::uint64_t lru   = 0;
         std::uint64_t pin   = 0;
     };
@@ -169,16 +172,16 @@ private:
     static constexpr int kPromoRing = 4;
 
     struct ExchangeBuf {
-        std::int32_t idx[dims::kMaxStepTokens * dims::kTopK];
-        float wts[dims::kMaxStepTokens * dims::kTopK];
-        std::int32_t gpu_idx[dims::kMaxStepTokens * dims::kTopK];
-        float gpu_wts[dims::kMaxStepTokens * dims::kTopK];
+        std::int32_t idx[dims::kMaxStepTokens * dims::kMaxTopK];
+        float wts[dims::kMaxStepTokens * dims::kMaxTopK];
+        std::int32_t gpu_idx[dims::kMaxStepTokens * dims::kMaxTopK];
+        float gpu_wts[dims::kMaxStepTokens * dims::kMaxTopK];
         std::uint16_t x_bf16[dims::kMaxStepTokens * dims::kHidden];
         float y_cpu[dims::kMaxStepTokens * dims::kHidden];
         float promo_factors[kPromoRing][3];
-        float batch_gf[dims::kMaxStepTokens * dims::kTopK];
-        float batch_uf[dims::kMaxStepTokens * dims::kTopK];
-        float batch_w2f[dims::kMaxStepTokens * dims::kTopK];
+        float batch_gf[dims::kMaxStepTokens * dims::kMaxTopK];
+        float batch_uf[dims::kMaxStepTokens * dims::kMaxTopK];
+        float batch_w2f[dims::kMaxStepTokens * dims::kMaxTopK];
         std::int32_t prefill_counts[kMaxLayerSlots][dims::kExperts];
     };
 
@@ -197,7 +200,7 @@ private:
 
     void wait_pending_promotion();
     void poll_pending_promotion();
-    void launch_promotion(std::int32_t layer_slot, std::int32_t expert,
+    bool launch_promotion(std::int32_t layer_slot, std::int32_t expert,
                           const kernels::Nvfp4Experts& host_exp, std::uint64_t pin,
                           cudaStream_t main_stream);
     void build_rehydrate_queue();

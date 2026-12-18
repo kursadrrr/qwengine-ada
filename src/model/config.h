@@ -2,6 +2,8 @@
 
 // Typed model configuration read from a Hugging Face model directory's config.json and
 // generation_config.json and validated against qwengine::dims.
+#include "core/model_dims.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <vector>
@@ -52,7 +54,8 @@ struct ModelConfig {
     float mtp_rope_theta       = 0;
 
     std::vector<std::int32_t> eos_token_ids;
-    std::int32_t pad_token_id = -1;
+    std::int32_t ple_eos_token_id = dims::kEosToken;
+    std::int32_t pad_token_id     = -1;
     SamplingDefaults sampling;
 
     static ModelConfig from_model_dir(const std::filesystem::path& model_dir);

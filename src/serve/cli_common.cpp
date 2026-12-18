@@ -2,6 +2,7 @@
 #include "serve/cli_common.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -96,6 +97,8 @@ std::uint32_t parse_u32(const char* text, const char* label) {
 bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOptions& options) {
     if (arg == "--model-dir" || arg == "--pack") {
         options.model_dir = value(arg == "--pack" ? "--pack" : "--model-dir");
+    } else if (arg == "--overlay") {
+        options.overlay_path = value("--overlay");
     } else if (arg == "--dflash-dir") {
         options.dflash_dir = value("--dflash-dir");
     } else if (arg == "--dflash-draft-head") {
@@ -128,6 +131,14 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.kv_cache = parse_kv_storage(value("--kv"));
     } else if (arg == "--dense") {
         options.dense_bf16 = parse_dense_bf16(value("--dense"));
+    } else if (arg == "--dense-bf16-from") {
+        const int n = parse_nonnegative_int(value("--dense-bf16-from"), "dense-bf16-from");
+        if (n > 40) throw std::invalid_argument("--dense-bf16-from must be in [0,40]");
+        options.dense_bf16_from = n;
+    } else if (arg == "--kv-host") {
+        options.kv_host = true;
+    } else if (arg == "--kv-vram-tokens") {
+        options.kv_vram_tokens = parse_u32(value("--kv-vram-tokens"), "kv-vram-tokens");
     } else if (arg == "--no-cuda-graph") {
         options.use_cuda_graph = false;
     } else if (arg == "--gpu-moe-layers") {
@@ -150,6 +161,24 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         }
     } else if (arg == "--moe-offload") {
         options.moe_offload = parse_moe_offload(value("--moe-offload"));
+    } else if (arg == "--moe-topk") {
+        const int k = parse_nonnegative_int(value("--moe-topk"), "moe-topk");
+        if (k < 8 || k > 16) throw std::invalid_argument("--moe-topk must be in [8,16]");
+        options.moe_routing.top_k = k;
+    } else if (arg == "--moe-entropy-topk") {
+        const char* v = value("--moe-entropy-topk");
+        int base = 0, boost = 0;
+        float thresh = -1.0f;
+        char extra = '\0';
+        if (std::sscanf(v, "%d,%d,%f%c", &base, &boost, &thresh, &extra) != 3 ||
+            base < 1 || base > 16 || boost < base || boost > 16 || !(thresh >= 0.0f)) {
+            throw std::invalid_argument(
+                "invalid --moe-entropy-topk (expected BASE,BOOST,THRESH with 1<=BASE<=BOOST<=16, THRESH>=0): " +
+                std::string(v));
+        }
+        options.moe_routing.entropy_base_k    = base;
+        options.moe_routing.entropy_boost_k   = boost;
+        options.moe_routing.entropy_threshold = thresh;
     } else if (arg == "--cpu-threads") {
         const int n = parse_nonnegative_int(value("--cpu-threads"), "cpu-threads");
         if (n > 64) throw std::invalid_argument("--cpu-threads must be in [0,64]");
@@ -204,10 +233,22 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    if (options.moe_routing.top_k != 0 &&
+        (options.moe_routing.top_k < 8 || options.moe_routing.top_k > 16)) {
+        throw std::invalid_argument("--moe-topk must be in [8,16]");
+    }
+    if (options.moe_routing.entropy_threshold >= 0.0F) {
+        if (options.moe_routing.entropy_base_k < 1 || options.moe_routing.entropy_base_k > 16 ||
+            options.moe_routing.entropy_boost_k < options.moe_routing.entropy_base_k ||
+            options.moe_routing.entropy_boost_k > 16) {
+            throw std::invalid_argument("--moe-entropy-topk bounds invalid (expected 1<=BASE<=BOOST<=16)");
+        }
+    }
 }
 
 std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
+           "  --overlay PATH            overlay .safetensors file (dense BF16 and/or NVFP4 expert overrides)\n"
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --loop PATH               recurrent-depth loop adapter dir (e.g. Looped-Qwen4-35B-A3B; alias --loop-dir)\n"
@@ -219,9 +260,14 @@ std::string engine_flags_usage() {
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
+           "  --dense-bf16-from N       store layers [N..39] + mixer + lm_head in pure BF16 (default off)\n"
+           "  --kv-host                 store QSA KV planes in 2 MiB hugepage pinned host RAM (1M ctx)\n"
+           "  --kv-vram-tokens N        hybrid tiered KV: keep 0..N-1 in VRAM and N..ctx-1 in host hugepages\n"
            "  --gpu-moe-layers N|auto   GPU-resident MoE layers [0..40] (default auto VRAM budget)\n"
            "  --expert-cache-mb N|auto  VRAM expert cache / prefill staging MiB (default auto)\n"
            "  --moe-offload auto|cache|cpu|hybrid  offload backend for RAM MoE layers (default auto)\n"
+           "  --moe-topk N              active MoE experts per token [8..16] (default: model config)\n"
+           "  --moe-entropy-topk B,K,T  entropy-gated adaptive top-K: BASE,BOOST,THRESH (default off)\n"
            "  --cpu-threads N           CPU MoE worker threads (0 = auto physical cores)\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"

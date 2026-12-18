@@ -96,6 +96,15 @@ public:
     [[nodiscard]] ThinkingBudgetStats thinking_stats() const noexcept;
     [[nodiscard]] std::optional<std::string> matched_stop_string() const;
 
+    // Quadratic </think> soft-landing logit bias ramp over [0.65*T_max, 0.80*T_max]
+    // for unrestricted thinking mode (max_tokens >= 2048, thinking_budget == 0).
+    [[nodiscard]] static float
+    compute_think_soft_landing_bias(std::size_t thinking_tokens, std::size_t max_tokens,
+                                    std::size_t thinking_budget = 0) noexcept;
+    [[nodiscard]] static float
+    think_soft_landing_bias(std::size_t thinking_tokens, std::size_t max_tokens,
+                            std::size_t thinking_budget = 0) noexcept;
+
 private:
     class Impl;
     OutputSession(std::shared_ptr<const Tokenizer> tokenizer, StopPolicy policy,

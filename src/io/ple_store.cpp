@@ -62,22 +62,26 @@ void ngram_row_ids(const PleParams& p, const std::int32_t* tokens, int T,
                    const NgramHistory& history, std::uint64_t* out) {
     std::int32_t prev1    = history.prev1;
     std::int32_t prev2    = history.prev2;
-    const std::int64_t m0 = p.multipliers[0];
-    const std::int64_t m1 = p.multipliers[1];
-    const std::int64_t m2 = p.multipliers[2];
+    const std::uint64_t m0 = static_cast<std::uint64_t>(p.multipliers[0]);
+    const std::uint64_t m1 = static_cast<std::uint64_t>(p.multipliers[1]);
+    const std::uint64_t m2 = static_cast<std::uint64_t>(p.multipliers[2]);
     for (int t = 0; t < T; ++t) {
-        const std::int32_t x0     = tokens[t];
-        const std::int32_t h1     = prev1;
-        const std::int32_t h2     = (prev1 == p.eos) ? p.eos : prev2;
-        const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * m0) ^
-                                    (static_cast<std::int64_t>(h1) * m1);
-        const std::int64_t mixed3 = mixed2 ^ (static_cast<std::int64_t>(h2) * m2);
-        std::uint64_t* row        = out + static_cast<std::size_t>(t) * kNgramHeads;
+        const std::int32_t x0      = tokens[t];
+        const std::int32_t h1      = prev1;
+        const std::int32_t h2      = (prev1 == p.eos) ? p.eos : prev2;
+        const std::uint64_t mixed2 =
+            (static_cast<std::uint64_t>(static_cast<std::int64_t>(x0)) * m0) ^
+            (static_cast<std::uint64_t>(static_cast<std::int64_t>(h1)) * m1);
+        const std::uint64_t mixed3 =
+            mixed2 ^ (static_cast<std::uint64_t>(static_cast<std::int64_t>(h2)) * m2);
+        std::uint64_t* row         = out + static_cast<std::size_t>(t) * kNgramHeads;
         for (int h = 0; h < kNgramHeadsPerOrder; ++h) {
-            row[h] = static_cast<std::uint64_t>(mixed2 % p.head_sizes[h] + p.head_offsets[h]);
+            row[h] = (mixed2 % static_cast<std::uint64_t>(p.head_sizes[h])) +
+                     static_cast<std::uint64_t>(p.head_offsets[h]);
         }
         for (int h = kNgramHeadsPerOrder; h < kNgramHeads; ++h) {
-            row[h] = static_cast<std::uint64_t>(mixed3 % p.head_sizes[h] + p.head_offsets[h]);
+            row[h] = (mixed3 % static_cast<std::uint64_t>(p.head_sizes[h])) +
+                     static_cast<std::uint64_t>(p.head_offsets[h]);
         }
         prev2 = prev1;
         prev1 = x0;
