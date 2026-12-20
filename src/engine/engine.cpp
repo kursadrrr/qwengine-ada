@@ -257,7 +257,9 @@ public:
     void clear_state_snapshots_on_worker();
     TokenLogprobsResult compute_token_logprobs_on_worker(std::vector<TokenId> token_ids,
                                                          std::int32_t start_idx,
-                                                         std::optional<MoeRoutingConfig> moe_routing);
+                                                         std::optional<MoeRoutingConfig> moe_routing,
+                                                         float temperature = 1.0f,
+                                                         std::int32_t top_k = 0);
 
 private:
     std::thread worker_;
@@ -1684,7 +1686,7 @@ void Engine::Impl::clear_state_snapshots_on_worker() { named_snapshots_->clear()
 
 TokenLogprobsResult Engine::Impl::compute_token_logprobs_on_worker(
     std::vector<TokenId> token_ids, std::int32_t start_idx,
-    std::optional<MoeRoutingConfig> moe_routing) {
+    std::optional<MoeRoutingConfig> moe_routing, float temperature, std::int32_t top_k) {
     const auto t0 = Clock::now();
     if (token_ids.size() < 2) {
         throw RequestError(RequestErrorKind::InvalidRequest,
@@ -1773,7 +1775,8 @@ TokenLogprobsResult Engine::Impl::compute_token_logprobs_on_worker(
             model::step_log_softmax_gather(logits, rows, dims::kVocab,
                                            static_cast<const int32_t*>(d_ref.p), 1,
                                            static_cast<float*>(d_lp.p),
-                                           static_cast<int32_t*>(d_arg.p), rt_->stream());
+                                           static_cast<int32_t*>(d_arg.p), rt_->stream(),
+                                           temperature, top_k);
             CUDA_CHECK(cudaMemcpyAsync(out_lp.data() + std::size_t(pos0 - prefix_end), d_lp.p,
                                        sizeof(float) * std::size_t(rows), cudaMemcpyDeviceToHost,
                                        rt_->stream()));
@@ -2040,11 +2043,12 @@ void Engine::clear_state_snapshots() {
 
 TokenLogprobsResult Engine::compute_token_logprobs(std::vector<TokenId> token_ids,
                                                    std::int32_t start_idx,
-                                                   std::optional<MoeRoutingConfig> moe_routing) {
+                                                   std::optional<MoeRoutingConfig> moe_routing,
+                                                   float temperature, std::int32_t top_k) {
     TokenLogprobsResult out;
     impl_->run_control([&] {
         out = impl_->compute_token_logprobs_on_worker(std::move(token_ids), start_idx,
-                                                      std::move(moe_routing));
+                                                      std::move(moe_routing), temperature, top_k);
     });
     return out;
 }

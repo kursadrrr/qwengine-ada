@@ -134,8 +134,11 @@ void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int
                            float* out_vals, int32_t* out_ids, cudaStream_t s);
 
 // Exact FP32 log-softmax gathered at ref_ids [rows][K] plus row argmax [rows].
+// When top_k > 0 (e.g. 20), computes exact top-k truncated log_softmax(logits / temperature)
+// matching the native sampler's behavior distribution.
 void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
                              const int32_t* ref_ids, int32_t K, float* out_logprobs,
-                             int32_t* out_argmax, cudaStream_t s);
+                             int32_t* out_argmax, cudaStream_t s,
+                             float temperature = 1.0f, int32_t top_k = 0);
 
 }  // namespace qwengine::model

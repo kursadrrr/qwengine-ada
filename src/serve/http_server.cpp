@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -407,6 +408,37 @@ void HttpServer::handle_token_logprobs(const httplib::Request& req, httplib::Res
         }
     }
 
+    float temperature = 1.0f;
+    if (body.contains("temperature") && !body.at("temperature").is_null()) {
+        const RequestJson& tv = body.at("temperature");
+        if (!tv.is_number()) {
+            ApiError err{.status = 400, .message = "temperature must be a number"};
+            write_openai_error(res, err);
+            return;
+        }
+        const double td = tv.get<double>();
+        if (!std::isfinite(td) || td <= 0.0 || td > 5.0) {
+            ApiError err{.status = 400, .message = "temperature must be in (0, 5]"};
+            write_openai_error(res, err);
+            return;
+        }
+        temperature = static_cast<float>(td);
+    }
+    std::int32_t top_k = 0;
+    if (body.contains("top_k") && !body.at("top_k").is_null()) {
+        const RequestJson& kv = body.at("top_k");
+        if (!kv.is_number_integer()) {
+            ApiError err{.status = 400, .message = "top_k must be an integer"};
+            write_openai_error(res, err);
+            return;
+        }
+        if (!parse_bounded_int32(kv, 0, 21, top_k)) {
+            ApiError err{.status = 400, .message = "top_k must be in [0, 20]"};
+            write_openai_error(res, err);
+            return;
+        }
+    }
+
     qwengine::TokenLogprobsResult result;
     if (body.contains("token_ids") && !body.at("token_ids").is_null()) {
         const RequestJson& arr = body.at("token_ids");
@@ -432,7 +464,7 @@ void HttpServer::handle_token_logprobs(const httplib::Request& req, httplib::Res
             }
             ids.push_back(tok);
         }
-        result = service_->compute_token_logprobs(std::move(ids), start_idx);
+        result = service_->compute_token_logprobs(std::move(ids), start_idx, {}, temperature, top_k);
     } else if (body.contains("messages") && !body.at("messages").is_null()) {
         if (!body.contains("model") || body.at("model").is_null()) {
             body["model"] = options_.model_id;
@@ -440,7 +472,7 @@ void HttpServer::handle_token_logprobs(const httplib::Request& req, httplib::Res
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
         OpenAIChatRequest parsed  = parse_chat_completion_request(body, limits);
-        result                    = service_->compute_chat_token_logprobs(parsed.generation, start_idx);
+        result                    = service_->compute_chat_token_logprobs(parsed.generation, start_idx, temperature, top_k);
     } else {
         ApiError err{.status = 400, .message = "token_ids or messages is required"};
         write_openai_error(res, err);

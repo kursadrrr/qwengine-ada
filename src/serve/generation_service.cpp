@@ -280,10 +280,11 @@ void GenerationService::clear_state_snapshots() {
 
 qwengine::TokenLogprobsResult GenerationService::compute_token_logprobs(
     std::vector<qwengine::TokenId> token_ids, std::int32_t start_idx,
-    std::optional<qwengine::MoeRoutingConfig> moe_routing) {
+    std::optional<qwengine::MoeRoutingConfig> moe_routing,
+    float temperature, std::int32_t top_k) {
     try {
         return engine_->compute_token_logprobs(std::move(token_ids), start_idx,
-                                               std::move(moe_routing));
+                                               std::move(moe_routing), temperature, top_k);
     } catch (const ApiException&) {
         throw;
     } catch (const qwengine::RequestError& exception) {
@@ -294,12 +295,14 @@ qwengine::TokenLogprobsResult GenerationService::compute_token_logprobs(
 }
 
 qwengine::TokenLogprobsResult GenerationService::compute_chat_token_logprobs(
-    const GenerationRequest& request, std::int32_t start_idx) {
+    const GenerationRequest& request, std::int32_t start_idx,
+    float temperature, std::int32_t top_k) {
     try {
         const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
         qwengine::PromptInput input             = to_prompt_input(request, semantics);
         qwengine::PreparedPrompt prompt         = engine_->prepare(std::move(input));
-        return engine_->compute_token_logprobs(prompt.token_ids(), start_idx, request.moe_routing);
+        return engine_->compute_token_logprobs(prompt.token_ids(), start_idx, request.moe_routing,
+                                               temperature, top_k);
     } catch (const ApiException&) {
         throw;
     } catch (const qwengine::RequestError& exception) {

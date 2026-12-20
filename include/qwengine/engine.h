@@ -108,10 +108,12 @@ public:
     void clear_state_snapshots();
 
     // Exact FP32 per-token prefill logprobs: returns log P(token_ids[i] | token_ids[0..i-1])
-    // for all i in [start_idx, token_ids.size()).
+    // for all i in [start_idx, token_ids.size()). Optional temperature & top_k match sampler μ.
     TokenLogprobsResult compute_token_logprobs(std::vector<TokenId> token_ids,
                                                std::int32_t start_idx                     = 1,
-                                               std::optional<MoeRoutingConfig> moe_routing = {});
+                                               std::optional<MoeRoutingConfig> moe_routing = {},
+                                               float temperature                          = 1.0f,
+                                               std::int32_t top_k                         = 0);
 
     [[nodiscard]] const EngineOptions& options() const;
     [[nodiscard]] std::uint32_t config_max_position_embeddings() const;

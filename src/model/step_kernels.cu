@@ -440,7 +440,8 @@ __global__ void log_softmax_topk_kernel(const float* __restrict__ logits, int32_
 __global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int32_t vocab,
                                           const int32_t* __restrict__ ref_ids, int32_t K,
                                           float* __restrict__ out_lp,
-                                          int32_t* __restrict__ out_argmax) {
+                                          int32_t* __restrict__ out_argmax,
+                                          float inv_temp, int32_t top_k) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const float* x = logits + std::size_t(row) * vocab;
@@ -473,18 +474,78 @@ __global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int3
   const float rmax = sval[0];
   if (tid == 0 && out_argmax != nullptr) out_argmax[row] = sidx[0];
 
+  const int32_t* ids = ref_ids + std::size_t(row) * K;
+  float* dst = out_lp + std::size_t(row) * K;
+
+  if (top_k > 0 && top_k < vocab) {
+    __shared__ float top_sum;
+    __shared__ float top_kth_val;
+    __shared__ int32_t top_kth_id;
+    float prev_val = rmax;
+    int32_t prev_id = sidx[0];
+    if (tid == 0) {
+      top_sum = 1.0f;  // exp((rmax - rmax) * inv_temp) == 1.0
+      top_kth_val = prev_val;
+      top_kth_id = prev_id;
+    }
+    __syncthreads();
+    for (int step = 1; step < top_k; ++step) {
+      float lbv = -INFINITY;
+      int32_t lbi = vocab;
+      for (int i = tid; i < vocab; i += 256) {
+        const float v = x[i];
+        if (v < prev_val || (v == prev_val && i > prev_id)) {
+          if (v > lbv || (v == lbv && i < lbi)) {
+            lbv = v;
+            lbi = i;
+          }
+        }
+      }
+      sval[tid] = lbv;
+      sidx[tid] = lbi;
+      __syncthreads();
+      for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+          const float ov = sval[tid + s];
+          const int32_t oi = sidx[tid + s];
+          if (ov > sval[tid] || (ov == sval[tid] && oi < sidx[tid])) {
+            sval[tid] = ov;
+            sidx[tid] = oi;
+          }
+        }
+        __syncthreads();
+      }
+      prev_val = sval[0];
+      prev_id = sidx[0];
+      if (tid == 0) {
+        if (prev_id < vocab) {
+          top_sum += expf((prev_val - rmax) * inv_temp);
+          top_kth_val = prev_val;
+          top_kth_id = prev_id;
+        }
+      }
+      __syncthreads();
+    }
+    const float lse_scaled = rmax * inv_temp + logf(top_sum);
+    for (int k = tid; k < K; k += 256) {
+      const int32_t id = ids[k];
+      const float v = x[id];
+      const bool in_support = (v > top_kth_val) || (v == top_kth_val && id <= top_kth_id);
+      dst[k] = in_support ? (v * inv_temp - lse_scaled) : -1e9f;
+    }
+    return;
+  }
+
   float local_sum = 0.0f;
-  for (int i = tid; i < vocab; i += 256) local_sum += expf(x[i] - rmax);
+  for (int i = tid; i < vocab; i += 256) local_sum += expf((x[i] - rmax) * inv_temp);
   sval[tid] = local_sum;
   __syncthreads();
   for (int s = 128; s > 0; s >>= 1) {
     if (tid < s) sval[tid] += sval[tid + s];
     __syncthreads();
   }
-  const float lse = rmax + logf(sval[0]);
-  const int32_t* ids = ref_ids + std::size_t(row) * K;
-  float* dst = out_lp + std::size_t(row) * K;
-  for (int k = tid; k < K; k += 256) dst[k] = x[ids[k]] - lse;
+  const float lse_scaled = rmax * inv_temp + logf(sval[0]);
+  for (int k = tid; k < K; k += 256) dst[k] = x[ids[k]] * inv_temp - lse_scaled;
 }
 
 }  // namespace
@@ -596,9 +657,11 @@ void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int
 
 void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
                              const int32_t* ref_ids, int32_t K, float* out_logprobs,
-                             int32_t* out_argmax, cudaStream_t s) {
+                             int32_t* out_argmax, cudaStream_t s,
+                             float temperature, int32_t top_k) {
+  const float inv_temp = (temperature > 0.0f) ? (1.0f / temperature) : 1.0f;
   log_softmax_gather_kernel<<<rows, 256, 0, s>>>(logits, vocab, ref_ids, K, out_logprobs,
-                                                 out_argmax);
+                                                 out_argmax, inv_temp, top_k);
   CUDA_CHECK(cudaGetLastError());
 }
 

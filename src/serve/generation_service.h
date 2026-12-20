@@ -145,9 +145,11 @@ public:
     // Per-token prefill logprobs (accepts raw token_ids OR renders a chat GenerationRequest).
     qwengine::TokenLogprobsResult compute_token_logprobs(
         std::vector<qwengine::TokenId> token_ids, std::int32_t start_idx = 1,
-        std::optional<qwengine::MoeRoutingConfig> moe_routing = {});
+        std::optional<qwengine::MoeRoutingConfig> moe_routing = {},
+        float temperature = 1.0f, std::int32_t top_k = 0);
     qwengine::TokenLogprobsResult compute_chat_token_logprobs(
-        const GenerationRequest& request, std::int32_t start_idx = 1);
+        const GenerationRequest& request, std::int32_t start_idx = 1,
+        float temperature = 1.0f, std::int32_t top_k = 0);
 
     void warmup();
 
