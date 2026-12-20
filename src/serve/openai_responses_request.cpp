@@ -626,7 +626,16 @@ void parse_responses_sampling(const Json& body, GenerationRequest& output) {
 
 void parse_responses_stop(const Json& body, GenerationRequest& output) {
     if (!body.contains("stop") || body.at("stop").is_null()) { return; }
-    output.stop_strings_apply_to_reasoning = true;
+    output.stop_strings_apply_to_reasoning = false;
+    if (body.contains("stop_strings_apply_to_reasoning") &&
+        !body.at("stop_strings_apply_to_reasoning").is_null()) {
+        if (!body.at("stop_strings_apply_to_reasoning").is_boolean()) {
+            bad_request("stop_strings_apply_to_reasoning must be a boolean",
+                        "stop_strings_apply_to_reasoning");
+        }
+        output.stop_strings_apply_to_reasoning =
+            body.at("stop_strings_apply_to_reasoning").get<bool>();
+    }
     const Json& stop                       = body.at("stop");
     auto append                            = [&](const Json& value) {
         if (!value.is_string()) { bad_request("stop entries must be strings", "stop"); }
